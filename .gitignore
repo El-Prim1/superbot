@@ -1,4 +1,8 @@
 .env
+.env.local
 *.pyc
 __pycache__/
-.env.local
+
+# Source repositories used only as references; not part of SuperBot
+/ZovBot/
+/mafia-assistant-bot/

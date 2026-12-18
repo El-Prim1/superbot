@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import os
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -20,13 +19,13 @@ if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is not configured. Set it in the environment or .env file.")
 
 
-async def handle_ping(request):
-    return web.Response(text="Bot is alive!")
+async def handle_health(request):
+    return web.Response(text="OK")
 
 
 async def main():
     app = web.Application()
-    app.router.add_get("/", handle_ping)
+    app.router.add_get("/health", handle_health)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
@@ -44,14 +43,14 @@ async def main():
             event.update.update_id if event.update else None,
         )
 
-    await bot.delete_webhook(drop_pending_updates=True)
-    logger.info("Starting Telegram Bot Polling...")
-
     try:
+        await bot.delete_webhook()
+        logger.info("Starting Telegram Bot Polling...")
         await dp.start_polling(bot)
     finally:
         await bot.session.close()
         await runner.cleanup()
+        logger.info("Application stopped")
 
 
 if __name__ == "__main__":
