@@ -1,5 +1,7 @@
 import asyncio
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import asyncpg
@@ -255,3 +257,46 @@ class TestConcurrency:
             rows = await conn.fetch("SELECT version FROM schema_migrations")
             versions = [row["version"] for row in rows]
             assert versions.count("001_initial") == 1
+
+
+class TestDbProtection:
+    async def test_refuses_cleanup_on_wrong_database(self):
+        """Destructive cleanup must refuse when DB name != supertest."""
+        class _WrongDbConn:
+            async def fetchval(self, query):
+                return "postgres"
+
+            async def execute(self, *args, **kwargs):
+                raise AssertionError("DROP commands must not run on wrong DB")
+
+        class _WrongDbAcquireCM:
+            async def __aenter__(self):
+                return _WrongDbConn()
+
+            async def __aexit__(self, *args):
+                return None
+
+        class _WrongDbPool:
+            def acquire(self):
+                return _WrongDbAcquireCM()
+
+        with pytest.raises(RuntimeError, match="Refusing destructive cleanup"):
+            await _drop_all_tables_if_test_db(_WrongDbPool())
+
+
+def test_missing_supabase_test_dsn():
+    """Integration module must fail without SUPABASE_TEST_DSN env var."""
+    env = {k: v for k, v in os.environ.items() if k != "SUPABASE_TEST_DSN"}
+    project_root = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    )
+    code = "import tests.integration.test_schema"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=project_root,
+    )
+    assert result.returncode != 0
+    assert "SUPABASE_TEST_DSN" in result.stderr
