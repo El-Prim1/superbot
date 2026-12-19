@@ -24,7 +24,7 @@ async def _applied_versions(conn: asyncpg.Connection) -> set[str]:
     return {row["version"] for row in rows}
 
 
-async def _list_migration_files() -> list[Path]:
+def _list_migration_files() -> list[Path]:
     if not MIGRATIONS_DIR.exists():
         return []
     return sorted(MIGRATIONS_DIR.glob("*.sql"))

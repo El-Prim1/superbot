@@ -7,11 +7,10 @@ import pytest
 
 from infrastructure.db.migrate import run_migrations
 
-# Dedicated PostgreSQL service container in CI. Never production Supabase.
-PG_DSN = os.environ.get(
-    "SUPABASE_TEST_DSN",
-    "postgresql://postgres:postgres@localhost:5432/postgres",
-)
+# DSN MUST be explicitly provided via SUPABASE_TEST_DSN environment variable.
+# Fallback to localhost or any other DSN is strictly prohibited — it would risk
+# connecting to a real production database or a shared environment.
+PG_DSN = os.environ["SUPABASE_TEST_DSN"]
 
 EXPECTED_TABLES = {
     "groups",
@@ -79,15 +78,58 @@ def event_loop():
 
 @pytest.fixture
 async def pg_pool():
+    """Create a pool using the explicitly-required SUPABASE_TEST_DSN.
+
+    The DSN must point to a dedicated test database (not production Supabase).
+    Caller is responsible for ensuring test isolation; the fixture tears down
+    tables after the test completes.
+    """
     pool = await asyncpg.create_pool(PG_DSN, min_size=1, max_size=5)
     try:
-        await _drop_all_tables(pool)
+        await _drop_all_tables_if_test_db(pool)
         yield pool
     finally:
         await pool.close()
 
 
-async def _drop_all_tables(pool):
+def _dsn_database(dsn):
+    """Extract the database name from a libpq-style DSN."""
+    dsn = dsn.split("?", 1)[0].strip()
+    if "://" in dsn:
+        dsn = dsn.split("://", 1)[1]
+    if "@" in dsn:
+        dsn = dsn.rsplit("@", 1)[1]
+    if "/" in dsn:
+        db = dsn.rsplit("/", 1)[-1]
+    else:
+        db = dsn
+    if ":" in db:
+        db = db.split(":", 1)[0]
+    return db
+
+
+async def _drop_all_tables_if_test_db(pool):
+    """Drop all test tables only if the DSN targets a dedicated test database.
+
+    Raises RuntimeError if the DSN does not point at a test database,
+    preventing accidental data loss on production or shared databases.
+    """
+    db_name = _dsn_database(PG_DSN)
+    system_dbs = {"postgres", "template0", "template1", "template2", "rds"}
+
+    if db_name in system_dbs:
+        raise RuntimeError(
+            f"DSN targets system database '{db_name}'. "
+            f"Set SUPABASE_TEST_DSN to a dedicated test database."
+        )
+
+    dsn_lower = PG_DSN.lower()
+    if "test" not in dsn_lower:
+        raise RuntimeError(
+            f"DSN does not appear to target a test database: {PG_DSN}. "
+            f"Set SUPABASE_TEST_DSN to a dedicated test database."
+        )
+
     async with pool.acquire() as conn:
         await conn.execute("DROP INDEX IF EXISTS idx_users_chat_id")
         for table in reversed(list(EXPECTED_TABLES)):
@@ -141,15 +183,14 @@ async def _indexes(conn, table):
 
 
 class TestSchemaCreation:
-    async def test_all_tables_exist(self, pg_pool):
-        await run_migrations(pg_pool)
-        async with pg_pool.acquire() as conn:
+    async def test_all_tables_exist(self, clean_db):
+        async with clean_db.acquire() as conn:
             tables = await _tables(conn)
         assert EXPECTED_TABLES.issubset(tables), f"Missing tables: {EXPECTED_TABLES - tables}"
 
-    async def test_all_columns_and_types(self, pg_pool):
-        await run_migrations(pg_pool)
-        async with pg_pool.acquire() as conn:
+    async def test_all_columns_and_types(self, clean_db):
+        await run_migrations(clean_db)
+        async with clean_db.acquire() as conn:
             for table, expected_cols in EXPECTED_COLUMNS.items():
                 actual_cols = await _columns(conn, table)
                 for col, expected_type in expected_cols.items():
@@ -158,35 +199,35 @@ class TestSchemaCreation:
                         f"{table}.{col} expected {expected_type}, got {actual_cols[col]}"
                     )
 
-    async def test_primary_keys(self, pg_pool):
-        await run_migrations(pg_pool)
-        async with pg_pool.acquire() as conn:
+    async def test_primary_keys(self, clean_db):
+        await run_migrations(clean_db)
+        async with clean_db.acquire() as conn:
             for table, expected_pk in PRIMARY_KEYS.items():
                 actual_pk = await _primary_keys(conn, table)
                 assert actual_pk == expected_pk, (
                     f"{table} primary keys expected {expected_pk}, got {actual_pk}"
                 )
 
-    async def test_indexes(self, pg_pool):
-        await run_migrations(pg_pool)
-        async with pg_pool.acquire() as conn:
+    async def test_indexes(self, clean_db):
+        await run_migrations(clean_db)
+        async with clean_db.acquire() as conn:
             for table, expected_indexes in EXPECTED_INDEXES.items():
                 actual_indexes = await _indexes(conn, table)
                 for idx in expected_indexes:
                     assert idx in actual_indexes, f"Index {idx} missing on {table}"
 
-    async def test_boolean_columns(self, pg_pool):
-        await run_migrations(pg_pool)
-        async with pg_pool.acquire() as conn:
+    async def test_boolean_columns(self, clean_db):
+        await run_migrations(clean_db)
+        async with clean_db.acquire() as conn:
             cols = await _columns(conn, "dm_users")
             assert cols["dm_enabled"] == "boolean"
             cols = await _columns(conn, "convene_state")
             assert cols["active"] == "boolean"
             assert cols["stopped"] == "boolean"
 
-    async def test_mode_check_constraint(self, pg_pool):
-        await run_migrations(pg_pool)
-        async with pg_pool.acquire() as conn:
+    async def test_mode_check_constraint(self, clean_db):
+        await run_migrations(clean_db)
+        async with clean_db.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT conname, pg_get_constraintdef(oid)
@@ -199,9 +240,9 @@ class TestSchemaCreation:
 
 
 class TestMigrations:
-    async def test_migration_records_version(self, pg_pool):
-        await run_migrations(pg_pool)
-        async with pg_pool.acquire() as conn:
+    async def test_migration_records_version(self, clean_db):
+        await run_migrations(clean_db)
+        async with clean_db.acquire() as conn:
             rows = await conn.fetch("SELECT version FROM schema_migrations ORDER BY version")
             versions = {row["version"] for row in rows}
             assert "001_initial" in versions
