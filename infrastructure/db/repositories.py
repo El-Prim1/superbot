@@ -105,3 +105,18 @@ async def get_user_count(
             "SELECT COUNT(*) FROM users WHERE chat_id = $1", chat_id
         )
     return int(count)
+
+
+async def set_user_mode(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    user_id: int,
+    mode: str,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET mode = $1 WHERE chat_id = $2 AND user_id = $3",
+            mode,
+            chat_id,
+            user_id,
+        )

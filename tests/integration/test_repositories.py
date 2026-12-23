@@ -9,6 +9,7 @@ from infrastructure.db.repositories import (
     get_users_for_chat,
     get_user_chats,
     get_user_count,
+    set_user_mode,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -470,3 +471,68 @@ async def test_get_user_count_zero(clean_db):
     count = await get_user_count(pool, chat_id=999)
 
     assert count == 0
+
+
+async def test_set_user_mode_existing(clean_db):
+    """set_user_mode must update the mode of an existing user."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+
+    count_before = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2",
+        100,
+        42,
+    )
+    assert count_before == 1
+
+    await set_user_mode(pool, chat_id=100, user_id=42, mode="dm_only")
+
+    # Verify the actual mode value via SELECT (as required)
+    row = await pool.fetchrow(
+        "SELECT mode FROM users WHERE chat_id = $1 AND user_id = $2",
+        100,
+        42,
+    )
+    assert row is not None
+    assert row["mode"] == "dm_only", "mode must be updated to dm_only"
+    # Verify count unchanged
+    count_after = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2",
+        100,
+        42,
+    )
+    assert count_after == 1
+
+
+async def test_set_user_mode_nonexistent(clean_db):
+    """set_user_mode for a missing user must be a silent no-op (idempotent)."""
+    pool = clean_db
+
+    await set_user_mode(pool, chat_id=999, user_id=999, mode="dm_only")
+
+    # Verify no error occurred and no rows were affected
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2",
+        999,
+        999,
+    )
+    assert count == 0
+
+
+async def test_set_user_mode_check_constraint(clean_db):
+    """set_user_mode with an invalid mode value must raise CheckViolationError."""
+    import asyncpg
+
+    pool = clean_db
+
+    # Create a user first
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+
+    # Attempt to set an invalid mode — should raise CheckViolationError
+    with pytest.raises(asyncpg.CheckViolationError):
+        await set_user_mode(pool, chat_id=100, user_id=42, mode="invalid_mode")
