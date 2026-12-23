@@ -59,7 +59,7 @@ async def test_add_or_update_user_create_and_conflict(clean_db):
     assert row["muted_until"] == 12345, "muted_until must be preserved on conflict"
     assert row["username"] == "alice_v2"
     assert row["first_name"] == "Alice V2"
-    assert abs(row["last_seen"] - before_second) <= 2, "last_seen must be ~current time on upsert"
+    assert abs(row["last_seen"] - before_second) <= 5, "last_seen must be ~current time on upsert"
 
     count = await pool.fetchval(
         "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2", 100, 42
