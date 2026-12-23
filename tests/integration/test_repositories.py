@@ -156,7 +156,7 @@ async def test_remove_chat_existing(clean_db):
         "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES ($1, 1000)", 100
     )
     await pool.execute(
-        "INSERT INTO convene_state (chat_id, active, stopped, started_at) VALUES ($1, 1, 0, 2000)", 100
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) VALUES ($1, TRUE, FALSE, 2000)", 100
     )
     await pool.execute(
         "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), (2, 100)",
