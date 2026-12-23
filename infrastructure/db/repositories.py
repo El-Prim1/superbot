@@ -40,3 +40,23 @@ async def remove_user(
             chat_id,
             user_id,
         )
+
+
+async def remove_chat(
+    pool: asyncpg.Pool,
+    chat_id: int,
+) -> None:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "DELETE FROM users WHERE chat_id = $1", chat_id
+            )
+            await conn.execute(
+                "DELETE FROM convene_cooldown WHERE chat_id = $1", chat_id
+            )
+            await conn.execute(
+                "DELETE FROM convene_state WHERE chat_id = $1", chat_id
+            )
+            await conn.execute(
+                "DELETE FROM global_mute_chat_exceptions WHERE chat_id = $1", chat_id
+            )

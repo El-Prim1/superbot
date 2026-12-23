@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from infrastructure.db.repositories import add_or_update_user, remove_user
+from infrastructure.db.repositories import add_or_update_user, remove_user, remove_chat
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
 
@@ -143,3 +143,145 @@ async def test_remove_user_other_rows_unaffected(clean_db):
         (100, 43, "bob"),
         (200, 42, "alice2"),
     ], "only the targeted row must be removed"
+
+
+async def test_remove_chat_existing(clean_db):
+    """remove_chat must delete all rows for a chat_id across all 4 tables."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES ($1, 1000)", 100
+    )
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) VALUES ($1, 1, 0, 2000)", 100
+    )
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), (2, 100)",
+        42,
+        100,
+    )
+
+    # Verify data exists in all tables
+    count_users = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1", 100
+    )
+    count_cooldown = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = $1", 100
+    )
+    count_state = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = $1", 100
+    )
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = $1", 100
+    )
+    assert count_users == 1
+    assert count_cooldown == 1
+    assert count_state == 1
+    assert count_exceptions == 2
+
+    await remove_chat(pool, chat_id=100)
+
+    # Verify all rows deleted
+    count_users = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1", 100
+    )
+    count_cooldown = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = $1", 100
+    )
+    count_state = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = $1", 100
+    )
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = $1", 100
+    )
+    assert count_users == 0, "users row must be deleted"
+    assert count_cooldown == 0, "convene_cooldown row must be deleted"
+    assert count_state == 0, "convene_state row must be deleted"
+    assert count_exceptions == 0, "global_mute_chat_exceptions rows must be deleted"
+
+
+async def test_remove_chat_nonexistent(clean_db):
+    """remove_chat for a missing chat_id must be a silent no-op (idempotent)."""
+    pool = clean_db
+
+    # Execute 4 DELETEs via remove_chat — must not raise
+    await remove_chat(pool, chat_id=999)
+
+    # Verify counts remain 0 (no data to delete)
+    count_users = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1", 999
+    )
+    count_cooldown = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = $1", 999
+    )
+    count_state = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = $1", 999
+    )
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = $1", 999
+    )
+    assert count_users == 0
+    assert count_cooldown == 0
+    assert count_state == 0
+    assert count_exceptions == 0
+
+
+async def test_remove_chat_partial(clean_db):
+    """remove_chat must delete rows only from tables that contain the chat_id,
+    and must not raise if some tables do not contain it.
+
+    Creates data in only 2 of the 4 tables, calls remove_chat, and verifies
+    that the created rows are gone while the absence in other tables is benign.
+    """
+    pool = clean_db
+
+    # Create data in only users and convene_cooldown tables
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES ($1, 1000)", 100
+    )
+
+    # Verify data exists in 2 tables only
+    count_users = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1", 100
+    )
+    count_cooldown = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = $1", 100
+    )
+    count_state = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = $1", 100
+    )
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = $1", 100
+    )
+    assert count_users == 1
+    assert count_cooldown == 1
+    assert count_state == 0
+    assert count_exceptions == 0
+
+    # Remove the chat — should clean up only the tables that had data
+    await remove_chat(pool, chat_id=100)
+
+    # Verify the created rows are deleted
+    count_users = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1", 100
+    )
+    count_cooldown = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = $1", 100
+    )
+    # Verify tables that had no data remain empty (no error)
+    count_state = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = $1", 100
+    )
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = $1", 100
+    )
+    assert count_users == 0, "users row must be deleted"
+    assert count_cooldown == 0, "convene_cooldown row must be deleted"
+    assert count_state == 0, "convene_state must remain 0 (no data to delete)"
+    assert count_exceptions == 0, "global_mute_chat_exceptions must remain 0 (no data to delete)"
