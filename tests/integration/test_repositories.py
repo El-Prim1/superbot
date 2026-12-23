@@ -16,6 +16,10 @@ from infrastructure.db.repositories import (
     clear_global_mute,
     clear_global_mute_for_chat,
     is_global_mute_cleared_for_chat,
+    set_global_mute_pin,
+    get_global_mute_pin,
+    get_pending_global_mute_pins,
+    delete_global_mute_pin,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -950,3 +954,150 @@ async def test_clear_global_mute_rollback(clean_db):
 
     assert count_mutes == 1, "mute row must survive rolled-back transaction"
     assert count_exceptions == 2, "exceptions rows must survive rolled-back transaction"
+
+
+async def test_set_global_mute_pin_insert_and_update(clean_db):
+    """set_global_mute_pin must insert a new pin and update an existing one."""
+    pool = clean_db
+
+    # Insert a new pin
+    await set_global_mute_pin(
+        pool, user_id=42, chat_id=100, message_id=111, muted_until=1000
+    )
+
+    row = await pool.fetchrow(
+        "SELECT user_id, chat_id, message_id, muted_until "
+        "FROM global_mute_pins WHERE user_id = $1",
+        42,
+    )
+    assert row is not None
+    assert row["chat_id"] == 100
+    assert row["message_id"] == 111
+    assert row["muted_until"] == 1000
+
+    # UPSERT with different values — must update, not duplicate
+    await set_global_mute_pin(
+        pool, user_id=42, chat_id=200, message_id=222, muted_until=2000
+    )
+
+    rows = await pool.fetch(
+        "SELECT user_id, chat_id, message_id, muted_until "
+        "FROM global_mute_pins WHERE user_id = $1",
+        42,
+    )
+    assert len(rows) == 1, "UPSERT must not create a duplicate row"
+    assert rows[0]["chat_id"] == 200
+    assert rows[0]["message_id"] == 222
+    assert rows[0]["muted_until"] == 2000
+
+
+async def test_get_global_mute_pin_existing(clean_db):
+    """get_global_mute_pin must return a dict with pin fields."""
+    pool = clean_db
+
+    await set_global_mute_pin(
+        pool, user_id=42, chat_id=100, message_id=111, muted_until=1000
+    )
+
+    pin = await get_global_mute_pin(pool, user_id=42)
+
+    assert pin is not None
+    assert pin == {
+        "chat_id": 100,
+        "message_id": 111,
+        "muted_until": 1000,
+    }
+
+
+async def test_get_global_mute_pin_nonexistent(clean_db):
+    """get_global_mute_pin must return None for a missing pin."""
+    pool = clean_db
+
+    pin = await get_global_mute_pin(pool, user_id=999)
+
+    assert pin is None
+
+
+async def test_get_pending_global_mute_pins_empty(clean_db):
+    """get_pending_global_mute_pins must return empty list when table is empty."""
+    pool = clean_db
+
+    pins = await get_pending_global_mute_pins(pool)
+
+    assert pins == []
+
+
+async def test_get_pending_global_mute_pins_returns_rows(clean_db):
+    """get_pending_global_mute_pins must return all rows as list of dicts."""
+    pool = clean_db
+
+    await set_global_mute_pin(
+        pool, user_id=42, chat_id=100, message_id=111, muted_until=1000
+    )
+    await set_global_mute_pin(
+        pool, user_id=99, chat_id=200, message_id=222, muted_until=2000
+    )
+    await set_global_mute_pin(
+        pool, user_id=101, chat_id=300, message_id=333, muted_until=3000
+    )
+
+    pins = await get_pending_global_mute_pins(pool)
+
+    assert len(pins) == 3
+    by_user = {p["user_id"]: p for p in pins}
+    for p in pins:
+        assert set(p.keys()) == {"user_id", "chat_id", "message_id", "muted_until"}
+    assert by_user[42] == {
+        "user_id": 42,
+        "chat_id": 100,
+        "message_id": 111,
+        "muted_until": 1000,
+    }
+    assert by_user[99] == {
+        "user_id": 99,
+        "chat_id": 200,
+        "message_id": 222,
+        "muted_until": 2000,
+    }
+    assert by_user[101] == {
+        "user_id": 101,
+        "chat_id": 300,
+        "message_id": 333,
+        "muted_until": 3000,
+    }
+
+
+async def test_delete_global_mute_pin_existing(clean_db):
+    """delete_global_mute_pin must delete an existing pin."""
+    pool = clean_db
+
+    await set_global_mute_pin(
+        pool, user_id=42, chat_id=100, message_id=111, muted_until=1000
+    )
+
+    count_before = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_pins WHERE user_id = $1",
+        42,
+    )
+    assert count_before == 1
+
+    await delete_global_mute_pin(pool, user_id=42)
+
+    count_after = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_pins WHERE user_id = $1",
+        42,
+    )
+    assert count_after == 0, "pin must be deleted"
+
+
+async def test_delete_global_mute_pin_nonexistent(clean_db):
+    """delete_global_mute_pin for a missing pin must be a silent no-op."""
+    pool = clean_db
+
+    await delete_global_mute_pin(pool, user_id=999)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_pins WHERE user_id = $1",
+        999,
+    )
+    assert count == 0

@@ -220,3 +220,67 @@ async def is_global_mute_cleared_for_chat(
             chat_id,
         )
     return row is not None
+
+
+async def set_global_mute_pin(
+    pool: asyncpg.Pool,
+    user_id: int,
+    chat_id: int,
+    message_id: int,
+    muted_until: int,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO global_mute_pins (user_id, chat_id, message_id, muted_until)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (user_id) DO UPDATE SET
+                chat_id = EXCLUDED.chat_id,
+                message_id = EXCLUDED.message_id,
+                muted_until = EXCLUDED.muted_until
+            """,
+            user_id,
+            chat_id,
+            message_id,
+            muted_until,
+        )
+
+
+async def get_global_mute_pin(
+    pool: asyncpg.Pool,
+    user_id: int,
+) -> dict | None:
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT chat_id, message_id, muted_until
+            FROM global_mute_pins
+            WHERE user_id = $1
+            """,
+            user_id,
+        )
+    return dict(row) if row is not None else None
+
+
+async def get_pending_global_mute_pins(
+    pool: asyncpg.Pool,
+) -> list[dict]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT user_id, chat_id, message_id, muted_until
+            FROM global_mute_pins
+            """
+        )
+    return [dict(r) for r in rows]
+
+
+async def delete_global_mute_pin(
+    pool: asyncpg.Pool,
+    user_id: int,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM global_mute_pins WHERE user_id = $1",
+            user_id,
+        )
