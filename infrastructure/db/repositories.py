@@ -157,3 +157,66 @@ async def set_global_mute(
                 "DELETE FROM global_mute_chat_exceptions WHERE user_id = $1",
                 user_id,
             )
+
+
+async def get_global_mute(
+    pool: asyncpg.Pool,
+    user_id: int,
+) -> int:
+    async with pool.acquire() as conn:
+        row = await conn.fetchval(
+            "SELECT muted_until FROM global_mutes WHERE user_id = $1",
+            user_id,
+        )
+    return row if row is not None else 0
+
+
+async def clear_global_mute(
+    pool: asyncpg.Pool,
+    user_id: int,
+) -> None:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "DELETE FROM global_mutes WHERE user_id = $1",
+                user_id,
+            )
+            await conn.execute(
+                "DELETE FROM global_mute_chat_exceptions WHERE user_id = $1",
+                user_id,
+            )
+
+
+async def clear_global_mute_for_chat(
+    pool: asyncpg.Pool,
+    user_id: int,
+    chat_id: int,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO global_mute_chat_exceptions (user_id, chat_id)
+            VALUES ($1, $2)
+            ON CONFLICT (user_id, chat_id) DO NOTHING
+            """,
+            user_id,
+            chat_id,
+        )
+
+
+async def is_global_mute_cleared_for_chat(
+    pool: asyncpg.Pool,
+    user_id: int,
+    chat_id: int,
+) -> bool:
+    async with pool.acquire() as conn:
+        row = await conn.fetchval(
+            """
+            SELECT 1
+            FROM global_mute_chat_exceptions
+            WHERE user_id = $1 AND chat_id = $2
+            """,
+            user_id,
+            chat_id,
+        )
+    return row is not None

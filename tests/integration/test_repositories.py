@@ -12,6 +12,10 @@ from infrastructure.db.repositories import (
     set_user_mode,
     get_user_mode,
     set_global_mute,
+    get_global_mute,
+    clear_global_mute,
+    clear_global_mute_for_chat,
+    is_global_mute_cleared_for_chat,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -715,3 +719,234 @@ async def test_set_global_mute_clears_chat_exceptions(clean_db):
     )
     assert count_other1 == 2, "other user 99 exceptions must remain"
     assert count_other2 == 1, "other user 101 exceptions must remain"
+
+
+async def test_get_global_mute_existing(clean_db):
+    """get_global_mute must return muted_until for existing mute."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO global_mutes (user_id, muted_until) VALUES ($1, $2)",
+        42,
+        1234567890,
+    )
+
+    result = await get_global_mute(pool, user_id=42)
+
+    assert result == 1234567890
+
+
+async def test_get_global_mute_nonexistent(clean_db):
+    """get_global_mute must return 0 for non-existent mute."""
+    pool = clean_db
+
+    result = await get_global_mute(pool, user_id=999)
+
+    assert result == 0
+
+
+async def test_clear_global_mute_existing(clean_db):
+    """clear_global_mute must delete mute and all chat exceptions for the user."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO global_mutes (user_id, muted_until) VALUES ($1, $2)",
+        42,
+        1234567890,
+    )
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), ($1, $3), ($1, $4)",
+        42,
+        100,
+        200,
+        300,
+    )
+    # Other user's exceptions should remain
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2)",
+        99,
+        100,
+    )
+
+    await clear_global_mute(pool, user_id=42)
+
+    # Verify mute deleted
+    count_mutes = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mutes WHERE user_id = $1",
+        42,
+    )
+    assert count_mutes == 0
+
+    # Verify user's exceptions deleted
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        42,
+    )
+    assert count_exceptions == 0
+
+    # Other user's exceptions untouched
+    count_other = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        99,
+    )
+    assert count_other == 1
+
+
+async def test_clear_global_mute_nonexistent(clean_db):
+    """clear_global_mute for non-existent user must be silent no-op."""
+    pool = clean_db
+
+    await clear_global_mute(pool, user_id=999)
+
+    count_mutes = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mutes WHERE user_id = $1",
+        999,
+    )
+    assert count_mutes == 0
+
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        999,
+    )
+    assert count_exceptions == 0
+
+
+async def test_clear_global_mute_for_chat_new(clean_db):
+    """clear_global_mute_for_chat must insert exception for new pair (idempotent)."""
+    pool = clean_db
+
+    await clear_global_mute_for_chat(pool, user_id=42, chat_id=100)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1 AND chat_id = $2",
+        42,
+        100,
+    )
+    assert count == 1
+
+    # Call again - should still be 1 (idempotent)
+    await clear_global_mute_for_chat(pool, user_id=42, chat_id=100)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1 AND chat_id = $2",
+        42,
+        100,
+    )
+    assert count == 1
+
+
+async def test_clear_global_mute_for_chat_existing(clean_db):
+    """clear_global_mute_for_chat must be idempotent when exception already exists."""
+    pool = clean_db
+
+    # Pre-create exception
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2)",
+        42,
+        100,
+    )
+
+    await clear_global_mute_for_chat(pool, user_id=42, chat_id=100)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1 AND chat_id = $2",
+        42,
+        100,
+    )
+    assert count == 1
+
+
+async def test_is_global_mute_cleared_for_chat_true(clean_db):
+    """is_global_mute_cleared_for_chat must return True when exception exists."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2)",
+        42,
+        100,
+    )
+
+    result = await is_global_mute_cleared_for_chat(pool, user_id=42, chat_id=100)
+
+    assert result is True
+
+
+async def test_is_global_mute_cleared_for_chat_false(clean_db):
+    """is_global_mute_cleared_for_chat must return False when exception does not exist."""
+    pool = clean_db
+
+    result = await is_global_mute_cleared_for_chat(pool, user_id=999, chat_id=999)
+
+    assert result is False
+
+
+async def test_clear_global_mute_rollback(clean_db):
+    """
+    Verify clear_global_mute executes both DELETEs in a single transaction.
+
+    A PostgreSQL BEFORE DELETE trigger on global_mute_chat_exceptions raises
+    an exception during the second DELETE. Since both statements run inside
+    async with conn.transaction(), the first DELETE is rolled back too,
+    leaving both tables with the original data.
+    """
+    import asyncpg
+
+    pool = clean_db
+
+    # Create a function that always raises
+    await pool.execute(
+        """
+        CREATE OR REPLACE FUNCTION raise_on_delete()
+        RETURNS trigger AS $$
+        BEGIN
+            RAISE EXCEPTION 'forced rollback';
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    # Create BEFORE DELETE trigger on global_mute_chat_exceptions
+    await pool.execute(
+        """
+        CREATE TRIGGER trigger_raise_on_delete
+        BEFORE DELETE ON global_mute_chat_exceptions
+        FOR EACH ROW EXECUTE FUNCTION raise_on_delete();
+        """
+    )
+
+    try:
+        # Pre-insert data into both tables
+        await pool.execute(
+            "INSERT INTO global_mutes (user_id, muted_until) VALUES ($1, $2)",
+            42,
+            1234567890,
+        )
+        await pool.execute(
+            "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), ($1, $3)",
+            42,
+            100,
+            200,
+        )
+
+        # Call clear_global_mute - should raise due to trigger
+        with pytest.raises(asyncpg.PostgresError):
+            await clear_global_mute(pool, user_id=42)
+
+    finally:
+        # Clean up trigger and function
+        await pool.execute(
+            "DROP TRIGGER IF EXISTS trigger_raise_on_delete ON global_mute_chat_exceptions"
+        )
+        await pool.execute("DROP FUNCTION IF EXISTS raise_on_delete()")
+
+    # After rollback, both tables must still contain the original data
+    count_mutes = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mutes WHERE user_id = $1",
+        42,
+    )
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        42,
+    )
+
+    assert count_mutes == 1, "mute row must survive rolled-back transaction"
+    assert count_exceptions == 2, "exceptions rows must survive rolled-back transaction"
