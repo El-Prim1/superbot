@@ -7,6 +7,7 @@ from infrastructure.db.repositories import (
     remove_user,
     remove_chat,
     get_users_for_chat,
+    get_user_chats,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -371,3 +372,75 @@ async def test_get_users_for_chat_filters_by_chat(clean_db):
     assert result[0]["chat_id"] == 100
     assert result[0]["user_id"] == 42
     assert result[0]["username"] == "alice"
+
+
+async def test_get_user_chats_existing(clean_db):
+    """get_user_chats must return all chats for a user with all fields."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await add_or_update_user(
+        pool, chat_id=200, user_id=42, username="alice2", first_name="Alice Two"
+    )
+
+    result = await get_user_chats(pool, user_id=42)
+
+    assert len(result) == 2
+    for r in result:
+        assert set(r.keys()) == {"chat_id", "mode", "muted_until"}
+    chats = {r["chat_id"]: r for r in result}
+    assert chats[100]["mode"] == "both"
+    assert chats[100]["muted_until"] == 0
+    assert chats[200]["mode"] == "both"
+    assert chats[200]["muted_until"] == 0
+
+
+async def test_get_user_chats_ordering(clean_db):
+    """Results must be ordered by chat_id ASC."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=300, user_id=42, username="c", first_name="C"
+    )
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="a", first_name="A"
+    )
+    await add_or_update_user(
+        pool, chat_id=200, user_id=42, username="b", first_name="B"
+    )
+
+    result = await get_user_chats(pool, user_id=42)
+
+    assert len(result) == 3
+    assert [r["chat_id"] for r in result] == [100, 200, 300]
+
+
+async def test_get_user_chats_empty(clean_db):
+    """get_user_chats for a user with no chats must return empty list."""
+    pool = clean_db
+
+    result = await get_user_chats(pool, user_id=999)
+
+    assert result == []
+
+
+async def test_get_user_chats_filters_by_user(clean_db):
+    """get_user_chats must only return chats for the specified user_id."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await add_or_update_user(
+        pool, chat_id=200, user_id=50, username="bob", first_name="Bob"
+    )
+
+    result = await get_user_chats(pool, user_id=42)
+
+    assert len(result) == 1
+    assert set(result[0].keys()) == {"chat_id", "mode", "muted_until"}
+    assert result[0]["chat_id"] == 100
+    assert result[0]["mode"] == "both"
+    assert result[0]["muted_until"] == 0

@@ -77,3 +77,20 @@ async def get_users_for_chat(
             chat_id,
         )
     return [dict(row) for row in rows]
+
+
+async def get_user_chats(
+    pool: asyncpg.Pool,
+    user_id: int,
+) -> list[dict]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT chat_id, mode, muted_until
+            FROM users
+            WHERE user_id = $1
+            ORDER BY chat_id ASC
+            """,
+            user_id,
+        )
+    return [dict(row) for row in rows]
