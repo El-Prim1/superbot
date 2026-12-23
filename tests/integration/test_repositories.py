@@ -20,6 +20,8 @@ from infrastructure.db.repositories import (
     get_global_mute_pin,
     get_pending_global_mute_pins,
     delete_global_mute_pin,
+    add_dm_user,
+    get_dm_user_ids,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -1101,3 +1103,76 @@ async def test_delete_global_mute_pin_nonexistent(clean_db):
         999,
     )
     assert count == 0
+
+
+async def test_add_dm_user_new(clean_db):
+    """add_dm_user must insert a new dm_user with dm_enabled = TRUE."""
+    pool = clean_db
+
+    await add_dm_user(pool, user_id=42)
+
+    row = await pool.fetchrow(
+        "SELECT user_id, dm_enabled FROM dm_users WHERE user_id = $1",
+        42,
+    )
+    assert row is not None
+    assert row["user_id"] == 42
+    assert row["dm_enabled"] is True
+
+
+async def test_add_dm_user_idempotent(clean_db):
+    """add_dm_user must update dm_enabled to TRUE and not create duplicates."""
+    pool = clean_db
+
+    await add_dm_user(pool, user_id=42)
+
+    # Manually set dm_enabled = FALSE to simulate state change
+    await pool.execute(
+        "UPDATE dm_users SET dm_enabled = FALSE WHERE user_id = $1",
+        42,
+    )
+
+    count_before = await pool.fetchval(
+        "SELECT COUNT(*) FROM dm_users WHERE user_id = $1",
+        42,
+    )
+    assert count_before == 1
+
+    # Re-add — must set dm_enabled back to TRUE and not duplicate
+    await add_dm_user(pool, user_id=42)
+
+    row = await pool.fetchrow(
+        "SELECT user_id, dm_enabled FROM dm_users WHERE user_id = $1",
+        42,
+    )
+    assert row is not None
+    assert row["dm_enabled"] is True
+
+    count_after = await pool.fetchval(
+        "SELECT COUNT(*) FROM dm_users WHERE user_id = $1",
+        42,
+    )
+    assert count_after == 1, "add_dm_user must not create a duplicate row"
+
+
+async def test_get_dm_user_ids_empty(clean_db):
+    """get_dm_user_ids must return empty list when table is empty."""
+    pool = clean_db
+
+    ids = await get_dm_user_ids(pool)
+
+    assert ids == []
+
+
+async def test_get_dm_user_ids_returns_ids(clean_db):
+    """get_dm_user_ids must return all user_id values."""
+    pool = clean_db
+
+    await add_dm_user(pool, user_id=42)
+    await add_dm_user(pool, user_id=99)
+    await add_dm_user(pool, user_id=101)
+
+    ids = await get_dm_user_ids(pool)
+
+    assert len(ids) == 3
+    assert set(ids) == {42, 99, 101}
