@@ -8,6 +8,7 @@ from infrastructure.db.repositories import (
     remove_chat,
     get_users_for_chat,
     get_user_chats,
+    get_user_count,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -444,3 +445,28 @@ async def test_get_user_chats_filters_by_user(clean_db):
     assert result[0]["chat_id"] == 100
     assert result[0]["mode"] == "both"
     assert result[0]["muted_until"] == 0
+
+
+async def test_get_user_count_with_users(clean_db):
+    """get_user_count must return the correct number of users for a chat."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await add_or_update_user(
+        pool, chat_id=100, user_id=43, username="bob", first_name="Bob"
+    )
+
+    count = await get_user_count(pool, chat_id=100)
+
+    assert count == 2
+
+
+async def test_get_user_count_zero(clean_db):
+    """get_user_count for a chat with no users must return 0."""
+    pool = clean_db
+
+    count = await get_user_count(pool, chat_id=999)
+
+    assert count == 0

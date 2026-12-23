@@ -94,3 +94,14 @@ async def get_user_chats(
             user_id,
         )
     return [dict(row) for row in rows]
+
+
+async def get_user_count(
+    pool: asyncpg.Pool,
+    chat_id: int,
+) -> int:
+    async with pool.acquire() as conn:
+        count = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE chat_id = $1", chat_id
+        )
+    return int(count)
