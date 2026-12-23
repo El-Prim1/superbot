@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from infrastructure.db.repositories import add_or_update_user
@@ -10,6 +12,7 @@ async def test_add_or_update_user_create_and_conflict(clean_db):
     username/first_name/last_seen are updated."""
     pool = clean_db
 
+    before_first = int(time.time())
     await add_or_update_user(
         pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
     )
@@ -29,7 +32,7 @@ async def test_add_or_update_user_create_and_conflict(clean_db):
     assert row["first_name"] == "Alice"
     assert row["mode"] == "both"
     assert row["muted_until"] == 0
-    first_last_seen = row["last_seen"]
+    assert abs(row["last_seen"] - before_first) <= 2, "last_seen must be ~current time on create"
 
     await pool.execute(
         "UPDATE users SET mode = 'dm_only', muted_until = 12345 "
@@ -38,6 +41,7 @@ async def test_add_or_update_user_create_and_conflict(clean_db):
         42,
     )
 
+    before_second = int(time.time())
     await add_or_update_user(
         pool, chat_id=100, user_id=42, username="alice_v2", first_name="Alice V2"
     )
@@ -55,7 +59,7 @@ async def test_add_or_update_user_create_and_conflict(clean_db):
     assert row["muted_until"] == 12345, "muted_until must be preserved on conflict"
     assert row["username"] == "alice_v2"
     assert row["first_name"] == "Alice V2"
-    assert row["last_seen"] >= first_last_seen
+    assert abs(row["last_seen"] - before_second) <= 2, "last_seen must be ~current time on upsert"
 
     count = await pool.fetchval(
         "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2", 100, 42
