@@ -134,3 +134,26 @@ async def get_user_mode(
             user_id,
         )
     return mode if mode is not None else "both"
+
+
+async def set_global_mute(
+    pool: asyncpg.Pool,
+    user_id: int,
+    muted_until: int,
+) -> None:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO global_mutes (user_id, muted_until)
+                VALUES ($1, $2)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    muted_until = EXCLUDED.muted_until
+                """,
+                user_id,
+                muted_until,
+            )
+            await conn.execute(
+                "DELETE FROM global_mute_chat_exceptions WHERE user_id = $1",
+                user_id,
+            )

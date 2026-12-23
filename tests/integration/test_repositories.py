@@ -11,6 +11,7 @@ from infrastructure.db.repositories import (
     get_user_count,
     set_user_mode,
     get_user_mode,
+    set_global_mute,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -573,3 +574,144 @@ async def test_get_user_mode_nonexistent(clean_db):
     mode = await get_user_mode(pool, chat_id=999, user_id=999)
 
     assert mode == "both", "default mode must be 'both' for nonexistent user"
+
+
+async def test_set_global_mute_insert_new(clean_db):
+    """set_global_mute must insert a new mute and clear chat exceptions."""
+    pool = clean_db
+
+    # Pre-create some chat exceptions for the user
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), ($1, $3)",
+        42,
+        100,
+        200,
+    )
+    # Pre-create exceptions for another user (should not be affected)
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2)",
+        99,
+        100,
+    )
+
+    await set_global_mute(pool, user_id=42, muted_until=1234567890)
+
+    # Verify mute was inserted
+    row = await pool.fetchrow(
+        "SELECT muted_until FROM global_mutes WHERE user_id = $1",
+        42,
+    )
+    assert row is not None
+    assert row["muted_until"] == 1234567890
+
+    # Verify user's chat exceptions were cleared
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        42,
+    )
+    assert count_exceptions == 0, "user's chat exceptions must be cleared"
+
+    # Verify other user's exceptions untouched
+    count_other = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        99,
+    )
+    assert count_other == 1, "other user's exceptions must be untouched"
+
+    # Verify no duplicate rows
+    count_mutes = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mutes WHERE user_id = $1",
+        42,
+    )
+    assert count_mutes == 1, "no duplicate mute rows"
+
+
+async def test_set_global_mute_update_existing(clean_db):
+    """set_global_mute must update existing mute and clear chat exceptions."""
+    pool = clean_db
+
+    # Pre-create existing mute with old value
+    await pool.execute(
+        "INSERT INTO global_mutes (user_id, muted_until) VALUES ($1, $2)",
+        42,
+        1000,
+    )
+    # Pre-create chat exceptions for the user
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), ($1, $3)",
+        42,
+        100,
+        200,
+    )
+
+    await set_global_mute(pool, user_id=42, muted_until=9999999999)
+
+    # Verify mute was updated
+    row = await pool.fetchrow(
+        "SELECT muted_until FROM global_mutes WHERE user_id = $1",
+        42,
+    )
+    assert row is not None
+    assert row["muted_until"] == 9999999999, "muted_until must be updated"
+
+    # Verify chat exceptions were also cleared on update
+    count_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        42,
+    )
+    assert count_exceptions == 0, "chat exceptions must be cleared even on update"
+
+    # Verify no duplicate rows
+    count_mutes = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mutes WHERE user_id = $1",
+        42,
+    )
+    assert count_mutes == 1, "no duplicate mute rows"
+
+
+async def test_set_global_mute_clears_chat_exceptions(clean_db):
+    """set_global_mute must clear only the target user's chat exceptions."""
+    pool = clean_db
+
+    # Create exceptions for target user across multiple chats
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), ($1, $3), ($1, $4)",
+        42,
+        100,
+        200,
+        300,
+    )
+    # Create exceptions for another user (should remain)
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), ($1, $3)",
+        99,
+        100,
+        200,
+    )
+    # Create exceptions for third user in a different chat
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2)",
+        101,
+        999,
+    )
+
+    await set_global_mute(pool, user_id=42, muted_until=5555555555)
+
+    # Target user's exceptions must all be gone
+    count_target = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        42,
+    )
+    assert count_target == 0, "all target user's exceptions must be cleared"
+
+    # Other users' exceptions must remain
+    count_other1 = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        99,
+    )
+    count_other2 = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE user_id = $1",
+        101,
+    )
+    assert count_other1 == 2, "other user 99 exceptions must remain"
+    assert count_other2 == 1, "other user 101 exceptions must remain"
