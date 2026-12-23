@@ -60,3 +60,20 @@ async def remove_chat(
             await conn.execute(
                 "DELETE FROM global_mute_chat_exceptions WHERE chat_id = $1", chat_id
             )
+
+
+async def get_users_for_chat(
+    pool: asyncpg.Pool,
+    chat_id: int,
+) -> list[dict]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT chat_id, user_id, username, first_name, last_seen, mode, muted_until
+            FROM users
+            WHERE chat_id = $1
+            ORDER BY last_seen ASC, user_id ASC
+            """,
+            chat_id,
+        )
+    return [dict(row) for row in rows]

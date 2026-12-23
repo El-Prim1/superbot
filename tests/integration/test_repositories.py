@@ -2,7 +2,12 @@ import time
 
 import pytest
 
-from infrastructure.db.repositories import add_or_update_user, remove_user, remove_chat
+from infrastructure.db.repositories import (
+    add_or_update_user,
+    remove_user,
+    remove_chat,
+    get_users_for_chat,
+)
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
 
@@ -285,3 +290,84 @@ async def test_remove_chat_partial(clean_db):
     assert count_cooldown == 0, "convene_cooldown row must be deleted"
     assert count_state == 0, "convene_state must remain 0 (no data to delete)"
     assert count_exceptions == 0, "global_mute_chat_exceptions must remain 0 (no data to delete)"
+
+
+async def test_get_users_for_chat_returns_users(clean_db):
+    """get_users_for_chat must return all users for a chat with all fields."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await add_or_update_user(
+        pool, chat_id=100, user_id=43, username="bob", first_name="Bob"
+    )
+
+    result = await get_users_for_chat(pool, chat_id=100)
+
+    assert len(result) == 2
+    by_user = {r["user_id"]: r for r in result}
+    for r in result:
+        assert set(r.keys()) == {"chat_id", "user_id", "username", "first_name", "last_seen", "mode", "muted_until"}
+    assert by_user[42]["chat_id"] == 100
+    assert by_user[42]["username"] == "alice"
+    assert by_user[42]["first_name"] == "Alice"
+    assert by_user[42]["mode"] == "both"
+    assert by_user[42]["muted_until"] == 0
+    assert by_user[43]["chat_id"] == 100
+    assert by_user[43]["username"] == "bob"
+    assert by_user[43]["first_name"] == "Bob"
+    assert by_user[43]["mode"] == "both"
+    assert by_user[43]["muted_until"] == 0
+
+
+async def test_get_users_for_chat_ordering(clean_db):
+    """Results must be ordered by last_seen ASC, then user_id ASC."""
+    pool = clean_db
+
+    # Insert with explicit last_seen to control ordering
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 1, 'A', 'A', 300, 'both', 0)"
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 2, 'B', 'B', 100, 'both', 0)"
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 3, 'C', 'C', 200, 'both', 0)"
+    )
+
+    result = await get_users_for_chat(pool, chat_id=100)
+
+    assert len(result) == 3
+    assert [r["user_id"] for r in result] == [2, 3, 1], "order must be last_seen ASC, user_id ASC"
+
+
+async def test_get_users_for_chat_empty(clean_db):
+    """get_users_for_chat for a chat with no users must return empty list."""
+    pool = clean_db
+
+    result = await get_users_for_chat(pool, chat_id=999)
+
+    assert result == []
+
+
+async def test_get_users_for_chat_filters_by_chat(clean_db):
+    """get_users_for_chat must only return users for the specified chat_id."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await add_or_update_user(
+        pool, chat_id=200, user_id=50, username="carol", first_name="Carol"
+    )
+
+    result = await get_users_for_chat(pool, chat_id=100)
+
+    assert len(result) == 1
+    assert result[0]["chat_id"] == 100
+    assert result[0]["user_id"] == 42
+    assert result[0]["username"] == "alice"
