@@ -27,3 +27,16 @@ async def add_or_update_user(
             first_name,
             int(time.time()),
         )
+
+
+async def remove_user(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    user_id: int,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DELETE FROM users WHERE chat_id = $1 AND user_id = $2",
+            chat_id,
+            user_id,
+        )

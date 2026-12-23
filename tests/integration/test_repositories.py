@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from infrastructure.db.repositories import add_or_update_user
+from infrastructure.db.repositories import add_or_update_user, remove_user
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
 
@@ -86,3 +86,60 @@ async def test_add_or_update_user_username_none(clean_db):
     assert row["first_name"] == "NoName"
     assert row["mode"] == "both"
     assert row["muted_until"] == 0
+
+
+async def test_remove_user_existing(clean_db):
+    """remove_user must delete an existing users row."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    count_before = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2", 100, 42
+    )
+    assert count_before == 1
+
+    await remove_user(pool, chat_id=100, user_id=42)
+
+    count_after = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2", 100, 42
+    )
+    assert count_after == 0, "remove_user must delete the row"
+
+
+async def test_remove_user_nonexistent(clean_db):
+    """remove_user for a missing user must be a silent no-op (idempotent)."""
+    pool = clean_db
+
+    await remove_user(pool, chat_id=999, user_id=999)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2", 999, 999
+    )
+    assert count == 0
+
+
+async def test_remove_user_other_rows_unaffected(clean_db):
+    """remove_user must delete only the targeted (chat_id, user_id) row."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await add_or_update_user(
+        pool, chat_id=100, user_id=43, username="bob", first_name="Bob"
+    )
+    await add_or_update_user(
+        pool, chat_id=200, user_id=42, username="alice2", first_name="Alice Two"
+    )
+
+    await remove_user(pool, chat_id=100, user_id=42)
+
+    remaining = await pool.fetch(
+        "SELECT chat_id, user_id, username FROM users ORDER BY chat_id, user_id"
+    )
+    assert [(r["chat_id"], r["user_id"], r["username"]) for r in remaining] == [
+        (100, 43, "bob"),
+        (200, 42, "alice2"),
+    ], "only the targeted row must be removed"
