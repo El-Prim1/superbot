@@ -120,3 +120,17 @@ async def set_user_mode(
             chat_id,
             user_id,
         )
+
+
+async def get_user_mode(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    user_id: int,
+) -> str:
+    async with pool.acquire() as conn:
+        mode = await conn.fetchval(
+            "SELECT mode FROM users WHERE chat_id = $1 AND user_id = $2",
+            chat_id,
+            user_id,
+        )
+    return mode if mode is not None else "both"

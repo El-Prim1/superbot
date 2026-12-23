@@ -10,6 +10,7 @@ from infrastructure.db.repositories import (
     get_user_chats,
     get_user_count,
     set_user_mode,
+    get_user_mode,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -536,3 +537,39 @@ async def test_set_user_mode_check_constraint(clean_db):
     # Attempt to set an invalid mode — should raise CheckViolationError
     with pytest.raises(asyncpg.CheckViolationError):
         await set_user_mode(pool, chat_id=100, user_id=42, mode="invalid_mode")
+
+
+async def test_get_user_mode_existing(clean_db):
+    """get_user_mode must return the mode of an existing user."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+
+    mode = await get_user_mode(pool, chat_id=100, user_id=42)
+
+    assert mode == "both", "default mode must be 'both'"
+
+
+async def test_get_user_mode_after_update(clean_db):
+    """get_user_mode must reflect mode changes made by set_user_mode."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await set_user_mode(pool, chat_id=100, user_id=42, mode="dm_only")
+
+    mode = await get_user_mode(pool, chat_id=100, user_id=42)
+
+    assert mode == "dm_only", "mode must reflect set_user_mode update"
+
+
+async def test_get_user_mode_nonexistent(clean_db):
+    """get_user_mode for a missing user must return default 'both'."""
+    pool = clean_db
+
+    mode = await get_user_mode(pool, chat_id=999, user_id=999)
+
+    assert mode == "both", "default mode must be 'both' for nonexistent user"
