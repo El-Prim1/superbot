@@ -41,6 +41,7 @@ async def run_migrations(pool: asyncpg.Pool) -> None:
     """
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
             await _ensure_schema_migrations_table(conn)
 
     for migration_file in _list_migration_files():
