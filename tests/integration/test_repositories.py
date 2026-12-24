@@ -1974,6 +1974,71 @@ async def test_migrate_chat_id_mode_target_not_both_keeps_target(clean_db):
     assert row["mode"] == "dm_only", "mode kept from target (target.mode not 'both')"
 
 
+async def test_migrate_chat_id_muted_until_greatest(clean_db):
+    """Scenario: muted_until merged via GREATEST(target.muted_until, source.muted_until).
+
+    Case A: source.muted_until (5000) > target.muted_until (1000) → source value kept.
+    Case B: target.muted_until (5000) > source.muted_until (1000) → target value kept.
+    Both use the same user_id=42 so the ON CONFLICT merge path is exercised.
+    """
+    pool = clean_db
+    USER_ID = 42
+
+    # --- Case A: source.muted_until (5000) > target.muted_until (1000) ---
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, $1, 'alice', 'Alice', 5000, 'both', 5000)",
+        USER_ID,
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, $1, 'Alice', 'Target', 3000, 'both', 1000)",
+        USER_ID,
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    target_row = await pool.fetchrow(
+        "SELECT muted_until FROM users WHERE chat_id = 200 AND user_id = $1",
+        USER_ID,
+    )
+    assert target_row is not None
+    assert target_row["muted_until"] == 5000, (
+        "source.muted_until (5000) must win when greater than target.muted_until (1000)"
+    )
+
+    old_count = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = 100 AND user_id = $1",
+        USER_ID,
+    )
+    assert old_count == 0, "source user must be moved to the new chat"
+
+    # --- Case B: target.muted_until (5000) > source.muted_until (1000) ---
+    # Target still holds 5000 from Case A; re-seed the source with a lower value.
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, $1, 'alice', 'Alice', 5000, 'both', 1000)",
+        USER_ID,
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    target_row = await pool.fetchrow(
+        "SELECT muted_until FROM users WHERE chat_id = 200 AND user_id = $1",
+        USER_ID,
+    )
+    assert target_row is not None
+    assert target_row["muted_until"] == 5000, (
+        "target.muted_until (5000) must win when greater than source.muted_until (1000)"
+    )
+
+    old_count = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = 100 AND user_id = $1",
+        USER_ID,
+    )
+    assert old_count == 0, "source user must be moved to the new chat"
+
+
 async def test_migrate_chat_id_state_started_at_target_active(clean_db):
     """Scenario: target state active=TRUE → started_at from target."""
     pool = clean_db
