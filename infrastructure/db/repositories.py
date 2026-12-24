@@ -389,15 +389,22 @@ async def update_convene_state(
     stopped: bool | None = None,
 ) -> None:
     async with pool.acquire() as conn:
+        set_parts = []
+        values = []
+
         if active is not None:
-            await conn.execute(
-                "UPDATE convene_state SET active = $1 WHERE chat_id = $2",
-                active,
-                chat_id,
-            )
+            set_parts.append("active = $%d" % (len(values) + 1))
+            values.append(active)
+
         if stopped is not None:
-            await conn.execute(
-                "UPDATE convene_state SET stopped = $1 WHERE chat_id = $2",
-                stopped,
-                chat_id,
-            )
+            set_parts.append("stopped = $%d" % (len(values) + 1))
+            values.append(stopped)
+
+        if not set_parts:
+            return  # Both None — ничего не делаем
+
+        values.append(chat_id)
+        set_clause = ", ".join(set_parts)
+
+        query = "UPDATE convene_state SET %s WHERE chat_id = $%d" % (set_clause, len(values))
+        await conn.execute(query, *values)
