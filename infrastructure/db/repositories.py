@@ -408,3 +408,40 @@ async def update_convene_state(
 
         query = "UPDATE convene_state SET %s WHERE chat_id = $%d" % (set_clause, len(values))
         await conn.execute(query, *values)
+
+
+async def set_mute(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    user_id: int,
+    muted_until: int,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET muted_until = $1 WHERE chat_id = $2 AND user_id = $3",
+            muted_until,
+            chat_id,
+            user_id,
+        )
+
+
+async def get_mute(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    user_id: int,
+) -> int:
+    async with pool.acquire() as conn:
+        row = await conn.fetchval(
+            "SELECT muted_until FROM users WHERE chat_id = $1 AND user_id = $2",
+            chat_id,
+            user_id,
+        )
+    return row if row is not None else 0
+
+
+async def clear_mute(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    user_id: int,
+) -> None:
+    await set_mute(pool, chat_id, user_id, 0)

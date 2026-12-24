@@ -27,6 +27,9 @@ from infrastructure.db.repositories import (
     get_convene_state,
     set_convene_state,
     update_convene_state,
+    set_mute,
+    get_mute,
+    clear_mute,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -1357,3 +1360,98 @@ async def test_update_convene_state_nonexistent(clean_db):
         999,
     )
     assert count == 0
+
+
+async def test_set_mute_existing(clean_db):
+    """set_mute must update muted_until for an existing user."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await pool.execute(
+        "UPDATE users SET muted_until = 111 WHERE chat_id = $1 AND user_id = $2",
+        100,
+        42,
+    )
+
+    await set_mute(pool, chat_id=100, user_id=42, muted_until=222)
+
+    # Verify via get_mute
+    value = await get_mute(pool, chat_id=100, user_id=42)
+    assert value == 222, "get_mute must reflect the updated muted_until"
+
+    # Verify via direct SELECT
+    row = await pool.fetchval(
+        "SELECT muted_until FROM users WHERE chat_id = $1 AND user_id = $2",
+        100,
+        42,
+    )
+    assert row == 222, "DB must store the updated muted_until"
+
+
+async def test_set_mute_nonexistent(clean_db):
+    """set_mute for a missing user must be a silent no-op (no row created)."""
+    pool = clean_db
+
+    await set_mute(pool, chat_id=999, user_id=999, muted_until=123)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = $1 AND user_id = $2",
+        999,
+        999,
+    )
+    assert count == 0, "set_mute must not create a row for a missing user"
+
+
+async def test_get_mute_existing(clean_db):
+    """get_mute must return the stored muted_until for an existing user."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await pool.execute(
+        "UPDATE users SET muted_until = 222 WHERE chat_id = $1 AND user_id = $2",
+        100,
+        42,
+    )
+
+    value = await get_mute(pool, chat_id=100, user_id=42)
+
+    assert value == 222, "get_mute must return the stored muted_until"
+
+
+async def test_get_mute_nonexistent(clean_db):
+    """get_mute for a missing user must return 0."""
+    pool = clean_db
+
+    value = await get_mute(pool, chat_id=999, user_id=999)
+
+    assert value == 0, "get_mute must return default 0 for a missing user"
+
+
+async def test_clear_mute(clean_db):
+    """clear_mute must reset muted_until to 0 for an existing user."""
+    pool = clean_db
+
+    await add_or_update_user(
+        pool, chat_id=100, user_id=42, username="alice", first_name="Alice"
+    )
+    await pool.execute(
+        "UPDATE users SET muted_until = 222 WHERE chat_id = $1 AND user_id = $2",
+        100,
+        42,
+    )
+
+    await clear_mute(pool, chat_id=100, user_id=42)
+
+    row = await pool.fetchval(
+        "SELECT muted_until FROM users WHERE chat_id = $1 AND user_id = $2",
+        100,
+        42,
+    )
+    assert row == 0, "clear_mute must reset muted_until to 0"
+
+    value = await get_mute(pool, chat_id=100, user_id=42)
+    assert value == 0, "get_mute must reflect the reset value"
