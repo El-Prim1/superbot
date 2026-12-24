@@ -1733,9 +1733,10 @@ async def test_migrate_chat_id_rollback(clean_db):
     )
 
     # Seed target data in new chat (chat_id=200) to verify it remains unchanged after rollback
+    # Use same user_id=42 as source so ON CONFLICT triggers on op 1 (users merge)
     await pool.execute(
         "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
-        "VALUES (200, 99, 'bob', 'Bob', 7000, 'admin', 200)"
+        "VALUES (200, 42, 'bob', 'Bob', 7000, 'both', 200)"
     )
     await pool.execute(
         "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES (200, 9999999999)"
@@ -1774,46 +1775,93 @@ async def test_migrate_chat_id_rollback(clean_db):
         )
         await pool.execute("DROP FUNCTION IF EXISTS boom()")
 
-    # Verify rollback: source data intact in old chat, target data unchanged in new chat
+    # Verify rollback: source records intact in old chat
     count_users_old = await pool.fetchval(
         "SELECT COUNT(*) FROM users WHERE chat_id = 100"
     )
     assert count_users_old == 1, "users in old chat must be unchanged after rollback"
 
+    username_old = await pool.fetchval(
+        "SELECT username FROM users WHERE chat_id = 100 AND user_id = 42"
+    )
+    assert username_old == 'alice', "source users username must be unchanged after rollback"
+
+    cooldown_old_val = await pool.fetchval(
+        "SELECT last_convene_at FROM convene_cooldown WHERE chat_id = 100"
+    )
+    assert cooldown_old_val == 1234567890, "source convene_cooldown must be unchanged after rollback"
+
+    state_old_active = await pool.fetchval(
+        "SELECT active FROM convene_state WHERE chat_id = 100"
+    )
+    assert state_old_active is True, "source convene_state active must be unchanged after rollback"
+
+    state_old_stopped = await pool.fetchval(
+        "SELECT stopped FROM convene_state WHERE chat_id = 100"
+    )
+    assert state_old_stopped is False, "source convene_state stopped must be unchanged after rollback"
+
+    exceptions_old_count = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = 100 AND user_id = 42"
+    )
+    assert exceptions_old_count == 1, "source exceptions must be unchanged after rollback"
+
+    # Verify rollback: target records unchanged in new chat
     count_users_new = await pool.fetchval(
-        "SELECT COUNT(*) FROM users WHERE chat_id = 200"
+        "SELECT COUNT(*) FROM users WHERE chat_id = 200 AND user_id = 42"
     )
-    assert count_users_new == 1, "users in new chat must be unchanged after rollback"
+    assert count_users_new == 1, "target users row must exist after rollback"
 
-    bob_username = await pool.fetchval(
-        "SELECT username FROM users WHERE chat_id = 200 AND user_id = 99"
+    username_new = await pool.fetchval(
+        "SELECT username FROM users WHERE chat_id = 200 AND user_id = 42"
     )
-    assert bob_username == 'bob', "target users row must be unchanged after rollback"
+    assert username_new == 'bob', "target users username must be unchanged after rollback"
 
-    count_cooldown_old = await pool.fetchval(
-        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = 100"
+    first_name_new = await pool.fetchval(
+        "SELECT first_name FROM users WHERE chat_id = 200 AND user_id = 42"
     )
-    assert count_cooldown_old == 1, "convene_cooldown in old chat must be unchanged after rollback"
+    assert first_name_new == 'Bob', "target users first_name must be unchanged after rollback"
+
+    last_seen_new = await pool.fetchval(
+        "SELECT last_seen FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert last_seen_new == 7000, "target users last_seen must be unchanged after rollback"
+
+    mode_new = await pool.fetchval(
+        "SELECT mode FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert mode_new == 'both', "target users mode must be unchanged after rollback"
+
+    muted_until_new = await pool.fetchval(
+        "SELECT muted_until FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert muted_until_new == 200, "target users muted_until must be unchanged after rollback"
 
     cooldown_new_val = await pool.fetchval(
         "SELECT last_convene_at FROM convene_cooldown WHERE chat_id = 200"
     )
-    assert cooldown_new_val == 9999999999, "convene_cooldown in new chat must be unchanged after rollback"
+    assert cooldown_new_val == 9999999999, "target convene_cooldown must be unchanged after rollback"
 
-    count_state_old = await pool.fetchval(
-        "SELECT COUNT(*) FROM convene_state WHERE chat_id = 100"
+    state_new_active = await pool.fetchval(
+        "SELECT active FROM convene_state WHERE chat_id = 200"
     )
-    assert count_state_old == 1, "convene_state in old chat must be unchanged after rollback"
+    assert state_new_active is False, "target convene_state active must be unchanged after rollback"
+
+    state_new_stopped = await pool.fetchval(
+        "SELECT stopped FROM convene_state WHERE chat_id = 200"
+    )
+    assert state_new_stopped is True, "target convene_state stopped must be unchanged after rollback"
 
     state_new_started_at = await pool.fetchval(
         "SELECT started_at FROM convene_state WHERE chat_id = 200"
     )
-    assert state_new_started_at == 2222222222, "convene_state in new chat must be unchanged after rollback"
+    assert state_new_started_at == 2222222222, "target convene_state started_at must be unchanged after rollback"
 
-    count_exceptions_old = await pool.fetchval(
-        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = 100"
+    # Verify no partially transferred record in global_mute_chat_exceptions for new chat
+    exceptions_new_count = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = 200 AND user_id = 42"
     )
-    assert count_exceptions_old == 1, "exceptions in old chat must be unchanged after rollback"
+    assert exceptions_new_count == 0, "target exceptions must not contain partially transferred record"
 
 
 async def test_migrate_chat_id_merge_username_coalesce_target_null(clean_db):
