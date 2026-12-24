@@ -310,3 +310,94 @@ async def get_dm_user_ids(
             "SELECT user_id FROM dm_users"
         )
     return [row["user_id"] for row in rows]
+
+
+async def get_convene_cooldown(
+    pool: asyncpg.Pool,
+    chat_id: int,
+) -> int:
+    async with pool.acquire() as conn:
+        row = await conn.fetchval(
+            "SELECT last_convene_at FROM convene_cooldown WHERE chat_id = $1",
+            chat_id,
+        )
+    return row if row is not None else 0
+
+
+async def set_convene_cooldown(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    last_convene_at: int,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO convene_cooldown (chat_id, last_convene_at)
+            VALUES ($1, $2)
+            ON CONFLICT (chat_id) DO UPDATE SET
+                last_convene_at = EXCLUDED.last_convene_at
+            """,
+            chat_id,
+            last_convene_at,
+        )
+
+
+async def get_convene_state(
+    pool: asyncpg.Pool,
+    chat_id: int,
+) -> dict | None:
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT active, stopped, started_at
+            FROM convene_state
+            WHERE chat_id = $1
+            """,
+            chat_id,
+        )
+    return dict(row) if row is not None else None
+
+
+async def set_convene_state(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    active: bool,
+    stopped: bool,
+    started_at: int,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO convene_state (chat_id, active, stopped, started_at)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (chat_id) DO UPDATE SET
+                active = EXCLUDED.active,
+                stopped = EXCLUDED.stopped,
+                started_at = EXCLUDED.started_at
+            """,
+            chat_id,
+            active,
+            stopped,
+            started_at,
+        )
+
+
+async def update_convene_state(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    active: bool | None = None,
+    stopped: bool | None = None,
+) -> None:
+    async with pool.acquire() as conn:
+        if active is not None:
+            await conn.execute(
+                "UPDATE convene_state SET active = $1 WHERE chat_id = $2",
+                active,
+                chat_id,
+            )
+        if stopped is not None:
+            await conn.execute(
+                "UPDATE convene_state SET stopped = $1 WHERE chat_id = $2",
+                stopped,
+                chat_id,
+            )

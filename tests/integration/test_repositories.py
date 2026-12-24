@@ -22,6 +22,11 @@ from infrastructure.db.repositories import (
     delete_global_mute_pin,
     add_dm_user,
     get_dm_user_ids,
+    get_convene_cooldown,
+    set_convene_cooldown,
+    get_convene_state,
+    set_convene_state,
+    update_convene_state,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -1176,3 +1181,179 @@ async def test_get_dm_user_ids_returns_ids(clean_db):
 
     assert len(ids) == 3
     assert set(ids) == {42, 99, 101}
+
+
+async def test_get_convene_cooldown_existing(clean_db):
+    """get_convene_cooldown must return last_convene_at for existing record."""
+    pool = clean_db
+
+    await set_convene_cooldown(pool, chat_id=100, last_convene_at=5000)
+
+    value = await get_convene_cooldown(pool, chat_id=100)
+
+    assert value == 5000
+
+
+async def test_get_convene_cooldown_nonexistent(clean_db):
+    """get_convene_cooldown must return 0 for missing record."""
+    pool = clean_db
+
+    value = await get_convene_cooldown(pool, chat_id=999)
+
+    assert value == 0
+
+
+async def test_set_convene_cooldown_create(clean_db):
+    """set_convene_cooldown must insert a new record."""
+    pool = clean_db
+
+    await set_convene_cooldown(pool, chat_id=100, last_convene_at=5000)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = $1",
+        100,
+    )
+    assert count == 1
+
+    value = await get_convene_cooldown(pool, chat_id=100)
+    assert value == 5000
+
+
+async def test_set_convene_cooldown_update(clean_db):
+    """set_convene_cooldown must update an existing record via UPSERT."""
+    pool = clean_db
+
+    await set_convene_cooldown(pool, chat_id=100, last_convene_at=5000)
+
+    await set_convene_cooldown(pool, chat_id=100, last_convene_at=6000)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = $1",
+        100,
+    )
+    assert count == 1, "UPSERT must not create a duplicate row"
+
+    value = await get_convene_cooldown(pool, chat_id=100)
+    assert value == 6000
+
+
+async def test_get_convene_state_existing(clean_db):
+    """get_convene_state must return a dict with all fields."""
+    pool = clean_db
+
+    await set_convene_state(pool, chat_id=100, active=True, stopped=False, started_at=7000)
+
+    state = await get_convene_state(pool, chat_id=100)
+
+    assert state is not None
+    assert state == {"active": True, "stopped": False, "started_at": 7000}
+
+
+async def test_get_convene_state_nonexistent(clean_db):
+    """get_convene_state must return None for missing record."""
+    pool = clean_db
+
+    state = await get_convene_state(pool, chat_id=999)
+
+    assert state is None
+
+
+async def test_set_convene_state_create(clean_db):
+    """set_convene_state must insert a new record."""
+    pool = clean_db
+
+    await set_convene_state(pool, chat_id=100, active=True, stopped=False, started_at=7000)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = $1",
+        100,
+    )
+    assert count == 1
+
+
+async def test_set_convene_state_update(clean_db):
+    """set_convene_state must update an existing record with all fields."""
+    pool = clean_db
+
+    await set_convene_state(pool, chat_id=100, active=True, stopped=False, started_at=7000)
+    await set_convene_state(pool, chat_id=100, active=False, stopped=True, started_at=8000)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = $1",
+        100,
+    )
+    assert count == 1, "UPSERT must not create a duplicate row"
+
+    state = await get_convene_state(pool, chat_id=100)
+    assert state == {"active": False, "stopped": True, "started_at": 8000}
+
+
+async def test_update_convene_state_only_active(clean_db):
+    """update_convene_state with only active must preserve stopped and started_at."""
+    pool = clean_db
+
+    await set_convene_state(pool, chat_id=100, active=True, stopped=False, started_at=7000)
+
+    await update_convene_state(pool, chat_id=100, active=False)
+
+    state = await get_convene_state(pool, chat_id=100)
+    assert state is not None
+    assert state["active"] is False
+    assert state["stopped"] is False
+    assert state["started_at"] == 7000
+
+
+async def test_update_convene_state_only_stopped(clean_db):
+    """update_convene_state with only stopped must preserve active and started_at."""
+    pool = clean_db
+
+    await set_convene_state(pool, chat_id=100, active=True, stopped=False, started_at=7000)
+
+    await update_convene_state(pool, chat_id=100, stopped=True)
+
+    state = await get_convene_state(pool, chat_id=100)
+    assert state is not None
+    assert state["active"] is True
+    assert state["stopped"] is True
+    assert state["started_at"] == 7000
+
+
+async def test_update_convene_state_both(clean_db):
+    """update_convene_state with both args must update both fields."""
+    pool = clean_db
+
+    await set_convene_state(pool, chat_id=100, active=True, stopped=False, started_at=7000)
+
+    await update_convene_state(pool, chat_id=100, active=False, stopped=True)
+
+    state = await get_convene_state(pool, chat_id=100)
+    assert state is not None
+    assert state["active"] is False
+    assert state["stopped"] is True
+    assert state["started_at"] == 7000
+
+
+async def test_update_convene_state_no_args(clean_db):
+    """update_convene_state with no args must leave record unchanged."""
+    pool = clean_db
+
+    await set_convene_state(pool, chat_id=100, active=True, stopped=False, started_at=7000)
+
+    await update_convene_state(pool, chat_id=100)
+
+    state = await get_convene_state(pool, chat_id=100)
+    assert state is not None
+    assert state == {"active": True, "stopped": False, "started_at": 7000}
+
+
+async def test_update_convene_state_nonexistent(clean_db):
+    """update_convene_state on missing record must not create a new row."""
+    pool = clean_db
+
+    await update_convene_state(pool, chat_id=999, active=True)
+
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = $1",
+        999,
+    )
+    assert count == 0
