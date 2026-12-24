@@ -30,6 +30,7 @@ from infrastructure.db.repositories import (
     set_mute,
     get_mute,
     clear_mute,
+    migrate_chat_id,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
 
@@ -1455,3 +1456,535 @@ async def test_clear_mute(clean_db):
 
     value = await get_mute(pool, chat_id=100, user_id=42)
     assert value == 0, "get_mute must reflect the reset value"
+
+
+async def test_migrate_chat_id_old_has_data_new_empty(clean_db):
+    """Scenario A: old chat has data, new chat empty. All data moves."""
+    pool = clean_db
+
+    # Seed data in old chat (chat_id=100)
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, 'alice', 'Alice', 5000, 'both', 100)"
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 43, 'bob', 'Bob', 6000, 'dm_only', 200)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES (100, 7000)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) VALUES (100, TRUE, FALSE, 8000)"
+    )
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 100)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    # users moved to new chat
+    count_old_users = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = 100"
+    )
+    assert count_old_users == 0, "old users must be deleted"
+    rows_new_users = await pool.fetch(
+        "SELECT user_id, username, first_name, last_seen, mode, muted_until "
+        "FROM users WHERE chat_id = 200"
+    )
+    assert len(rows_new_users) == 2
+
+    # cooldown moved
+    count_old_cooldown = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = 100"
+    )
+    assert count_old_cooldown == 0
+    row_cooldown = await pool.fetchrow(
+        "SELECT last_convene_at FROM convene_cooldown WHERE chat_id = 200"
+    )
+    assert row_cooldown is not None
+    assert row_cooldown["last_convene_at"] == 7000
+
+    # state moved
+    count_old_state = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = 100"
+    )
+    assert count_old_state == 0
+    row_state = await pool.fetchrow(
+        "SELECT active, stopped, started_at FROM convene_state WHERE chat_id = 200"
+    )
+    assert row_state is not None
+    assert row_state["active"] is True
+    assert row_state["stopped"] is False
+    assert row_state["started_at"] == 8000
+
+    # exceptions moved
+    count_old_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = 100"
+    )
+    assert count_old_exceptions == 0
+    rows_exceptions = await pool.fetch(
+        "SELECT user_id, chat_id FROM global_mute_chat_exceptions"
+    )
+    assert [(r["user_id"], r["chat_id"]) for r in rows_exceptions] == [(42, 200)]
+
+
+async def test_migrate_chat_id_both_have_data(clean_db):
+    """Scenario B: both chats have data. Verify all merge rules."""
+    pool = clean_db
+
+    # Source (old_chat_id=100) user
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, 'alice', 'Old Alice', 5000, 'dm_only', 200)"
+    )
+    # Target (new_chat_id=200) user with same user_id
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, 42, 'Alice Target', 'Target Alice', 3000, 'both', 100)"
+    )
+
+    # Source cooldown
+    await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES (100, 5000)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES (200, 4000)"
+    )
+    # Target state (active=TRUE)
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) "
+        "VALUES (200, TRUE, FALSE, 1111)"
+    )
+    # Source state (stopped=TRUE)
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) "
+        "VALUES (100, FALSE, TRUE, 2222)"
+    )
+
+    # Exceptions: source has (42, 100)
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 100)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    # users merge: username from target (not NULL), first_name from source (source last_seen=5000 > target last_seen=3000),
+    # last_seen = GREATEST(3000, 5000) = 5000, mode: target='both' so take source mode='dm_only',
+    # muted_until = GREATEST(100, 200) = 200
+    row = await pool.fetchrow(
+        "SELECT username, first_name, last_seen, mode, muted_until "
+        "FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert row is not None
+    assert row["username"] == "Alice Target", "username from target (not NULL)"
+    assert row["first_name"] == "Old Alice", "first_name from source (source last_seen > target last_seen)"
+    assert row["last_seen"] == 5000, "last_seen = GREATEST"
+    assert row["mode"] == "dm_only", "mode from source (target.mode='both')"
+    assert row["muted_until"] == 200, "muted_until = GREATEST"
+
+    # old users deleted
+    count_old_users = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = 100"
+    )
+    assert count_old_users == 0
+
+    # cooldown: GREATEST(4000, 5000) = 5000
+    cooldown_row = await pool.fetchrow(
+        "SELECT last_convene_at FROM convene_cooldown WHERE chat_id = 200"
+    )
+    assert cooldown_row is not None
+    assert cooldown_row["last_convene_at"] == 5000
+
+    # state: active OR, stopped OR, started_at from target (target active=TRUE)
+    state_row = await pool.fetchrow(
+        "SELECT active, stopped, started_at FROM convene_state WHERE chat_id = 200"
+    )
+    assert state_row is not None
+    assert state_row["active"] is True, "active = OR"
+    assert state_row["stopped"] is True, "stopped = OR (source TRUE OR target FALSE)"
+    assert state_row["started_at"] == 1111, "started_at from target (target active=TRUE)"
+
+    # exceptions: (42, 100) moved to (42, 200); target has none
+    rows_exceptions = await pool.fetch(
+        "SELECT user_id, chat_id FROM global_mute_chat_exceptions ORDER BY user_id, chat_id"
+    )
+    assert [(r["user_id"], r["chat_id"]) for r in rows_exceptions] == [(42, 200)]
+
+
+async def test_migrate_chat_id_old_empty_new_has_data(clean_db):
+    """Scenario C: old chat empty, new chat has data. Target unchanged."""
+    pool = clean_db
+
+    # Target user
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, 42, 'Bob', 'Target Bob', 6000, 'chat_only', 50)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES (200, 7000)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) VALUES (200, FALSE, FALSE, 8000)"
+    )
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 200)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    # Target data unchanged
+    row = await pool.fetchrow(
+        "SELECT username, first_name, last_seen, mode, muted_until "
+        "FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert row is not None
+    assert row["username"] == "Bob"
+    assert row["first_name"] == "Target Bob"
+    assert row["last_seen"] == 6000
+    assert row["mode"] == "chat_only"
+    assert row["muted_until"] == 50
+
+    count_old_users = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = 100"
+    )
+    assert count_old_users == 0
+
+    cooldown_row = await pool.fetchrow(
+        "SELECT last_convene_at FROM convene_cooldown WHERE chat_id = 200"
+    )
+    assert cooldown_row is not None
+    assert cooldown_row["last_convene_at"] == 7000
+
+    state_row = await pool.fetchrow(
+        "SELECT active, stopped, started_at FROM convene_state WHERE chat_id = 200"
+    )
+    assert state_row is not None
+    assert state_row["active"] is False
+    assert state_row["stopped"] is False
+    assert state_row["started_at"] == 8000
+
+    count_old_exceptions = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = 100"
+    )
+    assert count_old_exceptions == 0
+
+
+async def test_migrate_chat_id_same_chat_id(clean_db):
+    """Scenario D: old_chat_id == new_chat_id must be a no-op."""
+    pool = clean_db
+
+    # Seed some data
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, 'alice', 'Alice', 5000, 'both', 100)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES (100, 7000)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) VALUES (100, TRUE, FALSE, 8000)"
+    )
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 100)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=100)
+
+    # Data unchanged
+    count = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = 100"
+    )
+    assert count == 1
+    cooldown_row = await pool.fetchrow(
+        "SELECT last_convene_at FROM convene_cooldown WHERE chat_id = 100"
+    )
+    assert cooldown_row is not None
+    state_row = await pool.fetchrow(
+        "SELECT active, stopped, started_at FROM convene_state WHERE chat_id = 100"
+    )
+    assert state_row is not None
+    exceptions_count = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = 100"
+    )
+    assert exceptions_count == 1
+
+
+async def test_migrate_chat_id_rollback(clean_db):
+    """Scenario E: real DB error mid-operation → full rollback of all 4 tables."""
+    import asyncpg
+
+    pool = clean_db
+
+    # Seed data in old chat
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, 'alice', 'Alice', 5000, 'both', 100)"
+    )
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 100)"
+    )
+
+    # Create a function that always raises
+    await pool.execute(
+        """
+        CREATE OR REPLACE FUNCTION boom()
+        RETURNS trigger AS $$
+        BEGIN
+            RAISE EXCEPTION 'forced rollback';
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    # Create BEFORE DELETE trigger on users (fires on op 2)
+    await pool.execute(
+        """
+        CREATE TRIGGER trigger_migrate_rollback
+        BEFORE DELETE ON users
+        FOR EACH ROW EXECUTE FUNCTION boom();
+        """
+    )
+
+    try:
+        with pytest.raises(asyncpg.PostgresError):
+            await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+    finally:
+        await pool.execute(
+            "DROP TRIGGER IF EXISTS trigger_migrate_rollback ON users"
+        )
+        await pool.execute("DROP FUNCTION IF EXISTS boom()")
+
+    # Verify rollback: old data intact, new chat empty
+    count_users_old = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = 100"
+    )
+    assert count_users_old == 1, "users must be unchanged after rollback"
+
+    count_users_new = await pool.fetchval(
+        "SELECT COUNT(*) FROM users WHERE chat_id = 200"
+    )
+    assert count_users_new == 0
+
+    count_cooldown_old = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = 100"
+    )
+    assert count_cooldown_old == 0
+
+    count_state_old = await pool.fetchval(
+        "SELECT COUNT(*) FROM convene_state WHERE chat_id = 100"
+    )
+    assert count_state_old == 0
+
+    count_exceptions_old = await pool.fetchval(
+        "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = 100"
+    )
+    assert count_exceptions_old == 1, "exceptions must be unchanged after rollback"
+
+
+async def test_migrate_chat_id_merge_username_coalesce_target_null(clean_db):
+    """Scenario: target username is NULL, source username is set → take source."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, 'alice', 'Alice', 5000, 'both', 0)"
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, 42, NULL, 'Target Alice', 3000, 'both', 0)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    row = await pool.fetchrow(
+        "SELECT username FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert row is not None
+    assert row["username"] == "alice", "username COALESCE takes source when target is NULL"
+
+
+async def test_migrate_chat_id_merge_username_coalesce_target_not_null(clean_db):
+    """Scenario: target username is set, source username is NULL → keep target."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, NULL, 'Old Alice', 5000, 'both', 0)"
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, 42, 'Target Alice', 'Target Alice', 3000, 'both', 0)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    row = await pool.fetchrow(
+        "SELECT username FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert row is not None
+    assert row["username"] == "Target Alice", "username COALESCE keeps target when target is not NULL"
+
+
+async def test_migrate_chat_id_first_name_equal_last_seen(clean_db):
+    """Scenario: source.last_seen == target.last_seen → keep target first_name."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, 'alice', 'Source First', 5000, 'both', 0)"
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, 42, 'Target Alice', 'Target First', 5000, 'both', 0)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    row = await pool.fetchrow(
+        "SELECT first_name FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert row is not None
+    assert row["first_name"] == "Target First", "equal last_seen keeps target first_name"
+
+
+async def test_migrate_chat_id_mode_target_both_takes_source(clean_db):
+    """Scenario: target.mode = 'both' → take source mode."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, 'alice', 'Alice', 5000, 'dm_only', 0)"
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, 42, 'Alice', 'Target', 3000, 'both', 0)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    row = await pool.fetchrow(
+        "SELECT mode FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert row is not None
+    assert row["mode"] == "dm_only", "mode taken from source when target.mode='both'"
+
+
+async def test_migrate_chat_id_mode_target_not_both_keeps_target(clean_db):
+    """Scenario: target.mode is not 'both' → keep target mode."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (100, 42, 'alice', 'Alice', 5000, 'chat_only', 0)"
+    )
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, 42, 'Alice', 'Target', 3000, 'dm_only', 0)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    row = await pool.fetchrow(
+        "SELECT mode FROM users WHERE chat_id = 200 AND user_id = 42"
+    )
+    assert row is not None
+    assert row["mode"] == "dm_only", "mode kept from target (target.mode not 'both')"
+
+
+async def test_migrate_chat_id_state_started_at_target_active(clean_db):
+    """Scenario: target state active=TRUE → started_at from target."""
+    pool = clean_db
+
+    # Source state
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) "
+        "VALUES (100, FALSE, TRUE, 2222)"
+    )
+    # Target state
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) "
+        "VALUES (200, TRUE, FALSE, 1111)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    row = await pool.fetchrow(
+        "SELECT started_at FROM convene_state WHERE chat_id = 200"
+    )
+    assert row is not None
+    assert row["started_at"] == 1111, "started_at from target (target active=TRUE)"
+
+
+async def test_migrate_chat_id_state_started_at_target_inactive(clean_db):
+    """Scenario: target state active=FALSE → started_at from source."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) "
+        "VALUES (100, TRUE, FALSE, 2222)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) "
+        "VALUES (200, FALSE, FALSE, 1111)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    row = await pool.fetchrow(
+        "SELECT started_at FROM convene_state WHERE chat_id = 200"
+    )
+    assert row is not None
+    assert row["started_at"] == 2222, "started_at from source (target active=FALSE)"
+
+
+async def test_migrate_chat_id_exceptions_no_conflict(clean_db):
+    """Scenario: exceptions move without conflict (new chat has none)."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 100)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    rows = await pool.fetch(
+        "SELECT user_id, chat_id FROM global_mute_chat_exceptions"
+    )
+    assert [(r["user_id"], r["chat_id"]) for r in rows] == [(42, 200)]
+
+
+async def test_migrate_chat_id_exceptions_with_conflict(clean_db):
+    """Scenario: exceptions with conflict — conflict rows are not duplicated."""
+    pool = clean_db
+
+    # Existing exception for user 42 at new chat
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 200)"
+    )
+    # Source exception at old chat
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 100)"
+    )
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    rows = await pool.fetch(
+        "SELECT user_id, chat_id FROM global_mute_chat_exceptions"
+    )
+    assert [(r["user_id"], r["chat_id"]) for r in rows] == [(42, 200)], "conflicting row must not be duplicated"
+
+
+async def test_migrate_chat_id_both_empty(clean_db):
+    """Both chats empty: no data, no errors."""
+    pool = clean_db
+
+    await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
+
+    count_users = await pool.fetchval("SELECT COUNT(*) FROM users")
+    assert count_users == 0
+    count_cooldown = await pool.fetchval("SELECT COUNT(*) FROM convene_cooldown")
+    assert count_cooldown == 0
+    count_state = await pool.fetchval("SELECT COUNT(*) FROM convene_state")
+    assert count_state == 0
+    count_exceptions = await pool.fetchval("SELECT COUNT(*) FROM global_mute_chat_exceptions")
+    assert count_exceptions == 0

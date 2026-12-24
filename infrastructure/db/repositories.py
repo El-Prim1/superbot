@@ -445,3 +445,111 @@ async def clear_mute(
     user_id: int,
 ) -> None:
     await set_mute(pool, chat_id, user_id, 0)
+
+
+async def migrate_chat_id(
+    pool: asyncpg.Pool,
+    old_chat_id: int,
+    new_chat_id: int,
+) -> None:
+    if old_chat_id == new_chat_id:
+        return
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            # 1. Перенести users с merge-правилами
+            await conn.execute(
+                """
+                INSERT INTO users (
+                    chat_id, user_id, username, first_name, last_seen, mode, muted_until
+                )
+                SELECT $1, user_id, username, first_name, last_seen, mode, muted_until
+                FROM users
+                WHERE chat_id = $2
+                ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                    username = COALESCE(users.username, excluded.username),
+                    first_name = CASE
+                        WHEN excluded.last_seen > users.last_seen
+                        THEN excluded.first_name
+                        ELSE users.first_name
+                    END,
+                    last_seen = GREATEST(users.last_seen, excluded.last_seen),
+                    mode = CASE
+                        WHEN users.mode = 'both' THEN excluded.mode
+                        ELSE users.mode
+                    END,
+                    muted_until = GREATEST(users.muted_until, excluded.muted_until)
+                """,
+                new_chat_id,
+                old_chat_id,
+            )
+
+            # 2. Удалить users со старым chat_id
+            await conn.execute(
+                "DELETE FROM users WHERE chat_id = $1",
+                old_chat_id,
+            )
+
+            # 3. Перенести convene_cooldown с GREATEST
+            await conn.execute(
+                """
+                INSERT INTO convene_cooldown (chat_id, last_convene_at)
+                SELECT $1, last_convene_at
+                FROM convene_cooldown
+                WHERE chat_id = $2
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    last_convene_at = GREATEST(convene_cooldown.last_convene_at, excluded.last_convene_at)
+                """,
+                new_chat_id,
+                old_chat_id,
+            )
+
+            # 4. Удалить convene_cooldown со старым chat_id
+            await conn.execute(
+                "DELETE FROM convene_cooldown WHERE chat_id = $1",
+                old_chat_id,
+            )
+
+            # 5. Перенести convene_state с merge active/stoped и started_at
+            await conn.execute(
+                """
+                INSERT INTO convene_state (chat_id, active, stopped, started_at)
+                SELECT $1, active, stopped, started_at
+                FROM convene_state
+                WHERE chat_id = $2
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    active = convene_state.active OR excluded.active,
+                    stopped = convene_state.stopped OR excluded.stopped,
+                    started_at = CASE
+                        WHEN convene_state.active = TRUE THEN convene_state.started_at
+                        ELSE excluded.started_at
+                    END
+                """,
+                new_chat_id,
+                old_chat_id,
+            )
+
+            # 6. Удалить convene_state со старым chat_id
+            await conn.execute(
+                "DELETE FROM convene_state WHERE chat_id = $1",
+                old_chat_id,
+            )
+
+            # 7. Перенести global_mute_chat_exceptions с DO NOTHING
+            await conn.execute(
+                """
+                INSERT INTO global_mute_chat_exceptions (user_id, chat_id)
+                SELECT user_id, $1
+                FROM global_mute_chat_exceptions
+                WHERE chat_id = $2
+                ON CONFLICT (user_id, chat_id) DO NOTHING
+                """,
+                new_chat_id,
+                old_chat_id,
+            )
+
+            # 8. Удалить global_mute_chat_exceptions со старым chat_id
+            await conn.execute(
+                "DELETE FROM global_mute_chat_exceptions WHERE chat_id = $1",
+                old_chat_id,
+            )
