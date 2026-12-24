@@ -1711,18 +1711,38 @@ async def test_migrate_chat_id_same_chat_id(clean_db):
 
 
 async def test_migrate_chat_id_rollback(clean_db):
-    """Scenario E: real DB error mid-operation → full rollback of all 4 tables."""
+    """Scenario E: real DB error on operation #8 → full rollback of all 4 tables."""
     import asyncpg
 
     pool = clean_db
 
-    # Seed data in old chat
+    # Seed source data in old chat (chat_id=100) for all 4 tables
     await pool.execute(
         "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
         "VALUES (100, 42, 'alice', 'Alice', 5000, 'both', 100)"
     )
     await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES (100, 1234567890)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) "
+        "VALUES (100, TRUE, FALSE, 1111111111)"
+    )
+    await pool.execute(
         "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES (42, 100)"
+    )
+
+    # Seed target data in new chat (chat_id=200) to verify it remains unchanged after rollback
+    await pool.execute(
+        "INSERT INTO users (chat_id, user_id, username, first_name, last_seen, mode, muted_until) "
+        "VALUES (200, 99, 'bob', 'Bob', 7000, 'admin', 200)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_cooldown (chat_id, last_convene_at) VALUES (200, 9999999999)"
+    )
+    await pool.execute(
+        "INSERT INTO convene_state (chat_id, active, stopped, started_at) "
+        "VALUES (200, FALSE, TRUE, 2222222222)"
     )
 
     # Create a function that always raises
@@ -1736,11 +1756,11 @@ async def test_migrate_chat_id_rollback(clean_db):
         $$ LANGUAGE plpgsql;
         """
     )
-    # Create BEFORE DELETE trigger on users (fires on op 2)
+    # Create BEFORE DELETE trigger on global_mute_chat_exceptions (fires on op 8, the last operation)
     await pool.execute(
         """
         CREATE TRIGGER trigger_migrate_rollback
-        BEFORE DELETE ON users
+        BEFORE DELETE ON global_mute_chat_exceptions
         FOR EACH ROW EXECUTE FUNCTION boom();
         """
     )
@@ -1750,35 +1770,50 @@ async def test_migrate_chat_id_rollback(clean_db):
             await migrate_chat_id(pool, old_chat_id=100, new_chat_id=200)
     finally:
         await pool.execute(
-            "DROP TRIGGER IF EXISTS trigger_migrate_rollback ON users"
+            "DROP TRIGGER IF EXISTS trigger_migrate_rollback ON global_mute_chat_exceptions"
         )
         await pool.execute("DROP FUNCTION IF EXISTS boom()")
 
-    # Verify rollback: old data intact, new chat empty
+    # Verify rollback: source data intact in old chat, target data unchanged in new chat
     count_users_old = await pool.fetchval(
         "SELECT COUNT(*) FROM users WHERE chat_id = 100"
     )
-    assert count_users_old == 1, "users must be unchanged after rollback"
+    assert count_users_old == 1, "users in old chat must be unchanged after rollback"
 
     count_users_new = await pool.fetchval(
         "SELECT COUNT(*) FROM users WHERE chat_id = 200"
     )
-    assert count_users_new == 0
+    assert count_users_new == 1, "users in new chat must be unchanged after rollback"
+
+    bob_username = await pool.fetchval(
+        "SELECT username FROM users WHERE chat_id = 200 AND user_id = 99"
+    )
+    assert bob_username == 'bob', "target users row must be unchanged after rollback"
 
     count_cooldown_old = await pool.fetchval(
         "SELECT COUNT(*) FROM convene_cooldown WHERE chat_id = 100"
     )
-    assert count_cooldown_old == 0
+    assert count_cooldown_old == 1, "convene_cooldown in old chat must be unchanged after rollback"
+
+    cooldown_new_val = await pool.fetchval(
+        "SELECT last_convene_at FROM convene_cooldown WHERE chat_id = 200"
+    )
+    assert cooldown_new_val == 9999999999, "convene_cooldown in new chat must be unchanged after rollback"
 
     count_state_old = await pool.fetchval(
         "SELECT COUNT(*) FROM convene_state WHERE chat_id = 100"
     )
-    assert count_state_old == 0
+    assert count_state_old == 1, "convene_state in old chat must be unchanged after rollback"
+
+    state_new_started_at = await pool.fetchval(
+        "SELECT started_at FROM convene_state WHERE chat_id = 200"
+    )
+    assert state_new_started_at == 2222222222, "convene_state in new chat must be unchanged after rollback"
 
     count_exceptions_old = await pool.fetchval(
         "SELECT COUNT(*) FROM global_mute_chat_exceptions WHERE chat_id = 100"
     )
-    assert count_exceptions_old == 1, "exceptions must be unchanged after rollback"
+    assert count_exceptions_old == 1, "exceptions in old chat must be unchanged after rollback"
 
 
 async def test_migrate_chat_id_merge_username_coalesce_target_null(clean_db):
