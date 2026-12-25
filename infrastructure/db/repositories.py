@@ -30,6 +30,19 @@ async def add_or_update_user(
         )
 
 
+async def ensure_group(pool: asyncpg.Pool, chat_id: int) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO groups (group_id, created_at)
+            VALUES ($1, $2)
+            ON CONFLICT (group_id) DO NOTHING
+            """,
+            chat_id,
+            int(time.time()),
+        )
+
+
 async def remove_user(
     pool: asyncpg.Pool,
     chat_id: int,

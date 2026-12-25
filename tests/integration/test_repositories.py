@@ -4,6 +4,7 @@ import pytest
 
 from infrastructure.db.repositories import (
     add_or_update_user,
+    ensure_group,
     remove_user,
     remove_chat,
     get_users_for_chat,
@@ -34,6 +35,18 @@ from infrastructure.db.repositories import (
     migrate_chat_id,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
+
+
+async def test_ensure_group_is_idempotent(clean_db):
+    pool = clean_db
+
+    await ensure_group(pool, 12345)
+    await ensure_group(pool, 12345)
+
+    rows = await pool.fetch(
+        "SELECT group_id FROM groups WHERE group_id = $1", 12345
+    )
+    assert [row["group_id"] for row in rows] == [12345]
 
 
 async def test_add_or_update_user_create_and_conflict(clean_db):

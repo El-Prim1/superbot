@@ -48,6 +48,9 @@ class ConveneOrchestrator:
         self._sleep = sleep
         self._chunk_delay = chunk_delay
 
+    async def stop_convene(self, chat_id: int) -> str:
+        return await self._convene.stop_convene(chat_id)
+
     async def run_convene(
         self,
         chat_id: int,

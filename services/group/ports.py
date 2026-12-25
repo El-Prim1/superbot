@@ -42,6 +42,24 @@ class ConveneMutePort(Protocol):
     ) -> bool: ...
 
 
+class GroupMembershipPort(Protocol):
+    async def ensure_group(self, chat_id: int) -> None: ...
+
+    async def add_or_update_user(
+        self,
+        chat_id: int,
+        user_id: int,
+        username: str | None,
+        first_name: str,
+    ) -> None: ...
+
+    async def remove_user(self, chat_id: int, user_id: int) -> None: ...
+
+    async def get_user_count(self, chat_id: int) -> int: ...
+
+    async def migrate_chat_id(self, old_chat_id: int, new_chat_id: int) -> None: ...
+
+
 class ConveneTelegramPort(Protocol):
     async def send_group_chunk(
         self,
