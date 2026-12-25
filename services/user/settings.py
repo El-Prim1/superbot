@@ -1,4 +1,6 @@
 import html
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from dataclasses import dataclass
 
 from services.mute.service import MuteService
@@ -103,4 +105,29 @@ def settings_display_text(chats: list[dict]) -> str | None:
         title = html.escape(str(chat["title"]))
         mode = MODE_NAMES.get(chat["mode"], "Везде")
         lines.append(f"<blockquote>• {title} — {mode}</blockquote>")
+    return "\n".join(lines)
+
+
+def build_settings_reminder_text(
+    chats: list[dict],
+    *,
+    now: int,
+    timezone: str = "UTC",
+) -> str | None:
+    if not chats:
+        return None
+    current_zone = ZoneInfo(timezone)
+    lines = ["РўРІРѕРё РЅР°СЃС‚СЂРѕР№РєРё:"]
+    for chat in chats:
+        title = html.escape(str(chat["title"]))
+        mode = MODE_NAMES.get(chat["mode"], "Р’РµР·РґРµ")
+        line = f"<blockquote>вЂў {title} вЂ” {mode}</blockquote>"
+        muted_until = int(chat.get("muted_until", 0))
+        if muted_until > now:
+            muted_time = datetime.fromtimestamp(
+                muted_until,
+                tz=current_zone,
+            ).strftime("%H:%M")
+            line += f", РѕС‚РєР»СЋС‡РµРЅРѕ РґРѕ {muted_time}"
+        lines.append(line)
     return "\n".join(lines)
