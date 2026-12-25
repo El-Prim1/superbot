@@ -5,6 +5,8 @@ import asyncpg
 
 
 GLOBAL_MUTE_UNPIN_LEASE_SECONDS = 300
+GLOBAL_MUTE_UNPIN_MAX_ATTEMPTS = 5
+GLOBAL_MUTE_UNPIN_ERROR_MAX_LENGTH = 1000
 
 
 async def add_or_update_user(
@@ -485,14 +487,17 @@ async def claim_global_mute_unpin_operation(
     *,
     now: int | None = None,
     lease_seconds: int = GLOBAL_MUTE_UNPIN_LEASE_SECONDS,
+    max_attempts: int = GLOBAL_MUTE_UNPIN_MAX_ATTEMPTS,
 ) -> dict | None:
     current_time = int(time.time()) if now is None else now
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
             UPDATE global_mute_unpin_operations
-            SET status = 'processing', processing_at = $2
+            SET status = 'processing', processing_at = $2,
+                attempt_count = attempt_count + 1
             WHERE operation_id = $1
+              AND attempt_count < $4
               AND (
                     (status = 'pending' AND next_attempt_at <= $2)
                     OR (
@@ -501,11 +506,13 @@ async def claim_global_mute_unpin_operation(
                     )
                   )
             RETURNING operation_id, user_id, chat_id, message_id, muted_until,
-                      next_attempt_at, created_at, status, processing_at
+                      next_attempt_at, created_at, status, processing_at,
+                      attempt_count, last_error, failed_at
             """,
             operation_id,
             current_time,
             lease_seconds,
+            max_attempts,
         )
     return dict(row) if row is not None else None
 
@@ -537,13 +544,22 @@ async def return_global_mute_unpin_operation_to_pending(
     operation_id: str,
     processing_at: int,
     next_attempt_at: int,
+    error: str,
+    *,
+    max_attempts: int = GLOBAL_MUTE_UNPIN_MAX_ATTEMPTS,
+    now: int | None = None,
 ) -> bool:
+    current_time = int(time.time()) if now is None else now
+    diagnostic = error[:GLOBAL_MUTE_UNPIN_ERROR_MAX_LENGTH]
     async with pool.acquire() as conn:
         result = await conn.execute(
             """
             UPDATE global_mute_unpin_operations
-            SET status = 'pending', processing_at = NULL,
-                next_attempt_at = $3
+            SET status = CASE WHEN attempt_count >= $4 THEN 'failed' ELSE 'pending' END,
+                processing_at = NULL,
+                next_attempt_at = $3,
+                last_error = $5,
+                failed_at = CASE WHEN attempt_count >= $4 THEN $6 ELSE NULL END
             WHERE operation_id = $1
               AND status = 'processing'
               AND processing_at = $2
@@ -551,6 +567,37 @@ async def return_global_mute_unpin_operation_to_pending(
             operation_id,
             processing_at,
             next_attempt_at,
+            max_attempts,
+            diagnostic,
+            current_time,
+        )
+    return result == "UPDATE 1"
+
+
+async def fail_global_mute_unpin_operation(
+    pool: asyncpg.Pool,
+    operation_id: str,
+    processing_at: int,
+    error: str,
+    *,
+    now: int | None = None,
+) -> bool:
+    failed_at = int(time.time()) if now is None else now
+    diagnostic = error[:GLOBAL_MUTE_UNPIN_ERROR_MAX_LENGTH]
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE global_mute_unpin_operations
+            SET status = 'failed', processing_at = NULL,
+                failed_at = $3, last_error = $4
+            WHERE operation_id = $1
+              AND status = 'processing'
+              AND processing_at = $2
+            """,
+            operation_id,
+            processing_at,
+            failed_at,
+            diagnostic,
         )
     return result == "UPDATE 1"
 

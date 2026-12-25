@@ -32,6 +32,7 @@ from infrastructure.db.repositories import (
     recover_expired_global_mute_unpin_operations,
     return_global_mute_unpin_operation_to_pending,
     complete_global_mute_unpin_operation,
+    fail_global_mute_unpin_operation,
     get_current_global_mute_pin,
     add_dm_user,
     get_dm_user_ids,
@@ -136,12 +137,86 @@ async def test_retry_state_requires_current_claim_and_updates_next_attempt(clean
     claimed = await claim_global_mute_unpin_operation(pool, "retry-op", now=5900)
 
     assert await return_global_mute_unpin_operation_to_pending(
-        pool, "retry-op", claimed["processing_at"], 5950
+        pool, "retry-op", claimed["processing_at"], 5950, "temporary", now=5940
     ) is True
     assert await update_global_mute_unpin_next_attempt(pool, "retry-op", 5960) is True
     operation = await get_global_mute_unpin_operation(pool, "retry-op")
     assert operation["status"] == "pending"
     assert operation["next_attempt_at"] == 5960
+
+
+async def test_fifth_failed_attempt_persists_failure_and_cannot_be_claimed(clean_db):
+    pool = clean_db
+    await create_global_mute_unpin_operation(pool, "failed-op", 42, 100, 1010, 9900, now=9900)
+    for attempt in range(1, 6):
+        claimed = await claim_global_mute_unpin_operation(
+            pool, "failed-op", now=9900 + attempt
+        )
+        assert claimed["attempt_count"] == attempt
+        if attempt < 5:
+            assert await return_global_mute_unpin_operation_to_pending(
+                pool,
+                "failed-op",
+                claimed["processing_at"],
+                9900 + attempt,
+                f"temporary {attempt}",
+                now=9900 + attempt,
+            ) is True
+        else:
+            assert await return_global_mute_unpin_operation_to_pending(
+                pool,
+                "failed-op",
+                claimed["processing_at"],
+                9905,
+                "permanent final failure",
+                now=9905,
+            ) is True
+
+    failed = await get_global_mute_unpin_operation(pool, "failed-op")
+    assert failed["status"] == "failed"
+    assert failed["failed_at"] == 9905
+    assert failed["last_error"] == "permanent final failure"
+    assert failed["attempt_count"] == 5
+    assert await claim_global_mute_unpin_operation(pool, "failed-op", now=10000) is None
+    assert not any(
+        item["operation_id"] == "failed-op"
+        for item in await get_pending_global_mute_unpin_operations(pool)
+    )
+
+
+async def test_rejected_claim_does_not_increment_and_expired_worker_cannot_record_failure(clean_db):
+    pool = clean_db
+    await create_global_mute_unpin_operation(pool, "lease-owner", 42, 100, 1011, 10000, now=10000)
+    first = await claim_global_mute_unpin_operation(pool, "lease-owner", now=10000)
+    assert first["attempt_count"] == 1
+    assert await claim_global_mute_unpin_operation(pool, "lease-owner", now=10100) is None
+    unchanged = await get_global_mute_unpin_operation(pool, "lease-owner")
+    assert unchanged["attempt_count"] == 1
+
+    await recover_expired_global_mute_unpin_operations(pool, now=10301)
+    second = await claim_global_mute_unpin_operation(pool, "lease-owner", now=10301)
+    assert second["attempt_count"] == 2
+    assert await fail_global_mute_unpin_operation(
+        pool, "lease-owner", first["processing_at"], "stale failure", now=10302
+    ) is False
+    current = await get_global_mute_unpin_operation(pool, "lease-owner")
+    assert current["status"] == "processing"
+    assert current["last_error"] is None
+
+
+async def test_permanent_failure_keeps_current_pin_pointer_and_recovery_excludes_it(clean_db):
+    pool = clean_db
+    await create_global_mute_unpin_operation(pool, "permanent-op", 42, 100, 1012, 11000, now=11000)
+    claimed = await claim_global_mute_unpin_operation(pool, "permanent-op", now=11000)
+    assert await fail_global_mute_unpin_operation(
+        pool, "permanent-op", claimed["processing_at"], "bad request", now=11001
+    ) is True
+
+    assert await recover_expired_global_mute_unpin_operations(pool, now=12000) == 0
+    operation = await get_global_mute_unpin_operation(pool, "permanent-op")
+    current = await get_current_global_mute_pin(pool, 42)
+    assert operation["status"] == "failed"
+    assert current["operation_id"] == "permanent-op"
 
 
 async def test_old_operation_cannot_delete_new_current_pointer(clean_db):

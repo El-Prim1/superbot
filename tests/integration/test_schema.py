@@ -73,6 +73,9 @@ EXPECTED_COLUMNS = {
         "created_at": "bigint",
         "status": "text",
         "processing_at": "bigint",
+        "attempt_count": "integer",
+        "last_error": "text",
+        "failed_at": "bigint",
     },
     "schema_migrations": {"version": "character varying"},
 }
