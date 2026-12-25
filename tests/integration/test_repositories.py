@@ -1187,6 +1187,21 @@ async def test_get_dm_user_ids_returns_ids(clean_db):
     assert set(ids) == {42, 99, 101}
 
 
+async def test_get_dm_user_ids_excludes_disabled_allowlist_entries(clean_db):
+    """get_dm_user_ids must return only enabled DM allowlist entries."""
+    pool = clean_db
+
+    await add_dm_user(pool, user_id=42)
+    await add_dm_user(pool, user_id=99)
+    await pool.execute(
+        "UPDATE dm_users SET dm_enabled = FALSE WHERE user_id = $1", 99
+    )
+
+    ids = await get_dm_user_ids(pool)
+
+    assert ids == [42]
+
+
 async def test_get_convene_cooldown_existing(clean_db):
     """get_convene_cooldown must return last_convene_at for existing record."""
     pool = clean_db

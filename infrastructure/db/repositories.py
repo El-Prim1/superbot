@@ -308,7 +308,7 @@ async def get_dm_user_ids(
 ) -> list[int]:
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT user_id FROM dm_users"
+            "SELECT user_id FROM dm_users WHERE dm_enabled = TRUE"
         )
     return [row["user_id"] for row in rows]
 
