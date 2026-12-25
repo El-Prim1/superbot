@@ -128,10 +128,7 @@ class ZovBotScheduler:
         next_attempt_at: int,
     ) -> None:
         if not self._scheduler.running:
-            logger.warning(
-                "Scheduler is not running; global mute pin for user %s will be restored on restart",
-                user_id,
-            )
+            logger.warning("Scheduler is not running; operation %s will restore on restart", operation_id)
             return
         self._scheduler.add_job(
             self._unpin_global_mute,
