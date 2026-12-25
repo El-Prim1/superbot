@@ -192,14 +192,20 @@ class ZovBotScheduler:
 
     async def _send_weekly_reminders(self) -> None:
         for user_id in await self._repository.get_dm_user_ids():
-            chats = await self._settings.get_user_chats(int(user_id))
-            if not chats:
+            try:
+                chats = await self._settings.get_user_chats(int(user_id))
+                if not chats:
+                    continue
+                text = build_settings_reminder_text(
+                    chats,
+                    now=int(self._clock()),
+                    timezone=self._config.timezone,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Failed to prepare weekly reminder for user %s", user_id)
                 continue
-            text = build_settings_reminder_text(
-                chats,
-                now=int(self._clock()),
-                timezone=self._config.timezone,
-            )
             if not text:
                 continue
             try:
