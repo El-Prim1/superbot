@@ -1,4 +1,4 @@
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Protocol
 
 from domain.group.models import ConveneUser
@@ -32,10 +32,24 @@ class ConveneParticipantsPort(Protocol):
     async def get_dm_user_ids(self) -> Sequence[int]: ...
 
 
+class ConveneMutePort(Protocol):
+    async def is_muted(
+        self,
+        chat_id: int,
+        user_id: int,
+        *,
+        now: int,
+    ) -> bool: ...
+
+
 class ConveneTelegramPort(Protocol):
     async def send_group_chunk(
         self,
         chat_id: int,
         reason: str | None,
         users: tuple[ConveneUser, ...],
+        *,
+        should_continue: Callable[[], Awaitable[bool]] | None = None,
     ) -> object: ...
+
+    async def send_group_notice(self, chat_id: int, text: str) -> object: ...

@@ -29,6 +29,8 @@ class TelegramConveneAdapter:
         chat_id: int,
         reason: str | None,
         users: tuple[ConveneUser, ...],
+        *,
+        should_continue: Callable[[], Awaitable[bool]] | None = None,
     ) -> object:
         text = build_convene_text(reason, users)
         if not text:
@@ -38,7 +40,34 @@ class TelegramConveneAdapter:
                 "Convene message exceeds Telegram's 4096-character limit"
             )
 
+        return await self._send_text(
+            chat_id,
+            text,
+            should_continue=should_continue,
+        )
+
+    async def send_group_notice(self, chat_id: int, text: str) -> object:
+        if not text:
+            raise ValueError("Convene notice cannot be empty")
+        if len(text) > TELEGRAM_MESSAGE_MAX_LENGTH:
+            raise ValueError("Convene notice exceeds Telegram's 4096-character limit")
+        return await self._bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+    async def _send_text(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        should_continue: Callable[[], Awaitable[bool]] | None = None,
+    ) -> object:
         for attempt in range(MAX_TELEGRAM_CALLS_PER_CHUNK):
+            if should_continue is not None and not await should_continue():
+                return None
             try:
                 return await self._bot.send_message(
                     chat_id=chat_id,
