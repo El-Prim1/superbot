@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest
@@ -22,19 +23,43 @@ class Mute:
 class PinRepository:
     pin: dict | None = None
     fail_write: bool = False
-    deleted: int = 0
+    operations: dict[str, dict] = field(default_factory=dict)
+    deleted: list[str] = field(default_factory=list)
 
-    async def set_global_mute_pin(self, user_id, chat_id, message_id, muted_until):
+    async def create_global_mute_unpin_operation_for_user(
+        self, user_id, chat_id, message_id, muted_until
+    ):
         if self.fail_write:
             raise RuntimeError("database write failed")
-        self.pin = {"chat_id": chat_id, "message_id": message_id, "muted_until": muted_until}
+        operation_id = str(uuid4())
+        operation = {
+            "operation_id": operation_id,
+            "user_id": user_id,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "muted_until": muted_until,
+            "next_attempt_at": muted_until,
+            "status": "pending",
+        }
+        self.operations[operation_id] = operation
+        self.pin = {key: operation[key] for key in ("chat_id", "message_id", "muted_until", "operation_id")}
+        return operation_id
 
     async def get_global_mute_pin(self, user_id):
         return self.pin
 
     async def delete_global_mute_pin(self, user_id):
-        self.deleted += 1
         self.pin = None
+
+    async def delete_pending_global_mute_unpin_operation(self, operation_id):
+        operation = self.operations.get(operation_id)
+        if not operation or operation["status"] != "pending":
+            return False
+        self.operations.pop(operation_id)
+        if self.pin and self.pin["operation_id"] == operation_id:
+            self.pin = None
+        self.deleted.append(operation_id)
+        return True
 
 
 class Telegram:
@@ -73,15 +98,15 @@ class Telegram:
 class Scheduler:
     fail: bool = False
     scheduled: list[tuple] = field(default_factory=list)
-    cancelled: list[int] = field(default_factory=list)
+    cancelled: list[str] = field(default_factory=list)
 
-    def schedule_global_mute_unpin(self, *args):
+    def schedule_global_mute_unpin(self, operation_id, next_attempt_at):
         if self.fail:
             raise RuntimeError("scheduler unavailable")
-        self.scheduled.append(args)
+        self.scheduled.append((operation_id, next_attempt_at))
 
-    def cancel_global_mute_unpin(self, user_id):
-        self.cancelled.append(user_id)
+    def cancel_global_mute_unpin(self, operation_id):
+        self.cancelled.append(operation_id)
 
 
 def service(*, telegram=None, repo=None, scheduler=None, mute=None):
@@ -95,16 +120,17 @@ def service(*, telegram=None, repo=None, scheduler=None, mute=None):
 
 
 @pytest.mark.asyncio
-async def test_activation_sends_pins_persists_then_schedules_correct_expiry():
+async def test_activation_sends_pins_persists_operation_then_schedules_it():
     telegram, repo, scheduler, mute = Telegram(), PinRepository(), Scheduler(), Mute()
     settings = service(telegram=telegram, repo=repo, scheduler=scheduler, mute=mute)
 
     until = await settings.set_global_mute(42)
 
+    operation_id = repo.pin["operation_id"]
     assert telegram.sent[0][0] == 42
     assert telegram.pinned == [(42, 501, True)]
-    assert repo.pin == {"chat_id": 42, "message_id": 501, "muted_until": until}
-    assert scheduler.scheduled == [(42, 42, 501, until)]
+    assert repo.operations[operation_id]["next_attempt_at"] == until
+    assert scheduler.scheduled == [(operation_id, until)]
 
 
 @pytest.mark.asyncio
@@ -114,87 +140,97 @@ async def test_send_or_pin_failure_does_not_persist_or_schedule():
         with pytest.raises(RuntimeError):
             await service(telegram=telegram, repo=repo, scheduler=scheduler).set_global_mute(42)
         assert repo.pin is None
+        assert repo.operations == {}
         assert scheduler.scheduled == []
 
 
 @pytest.mark.asyncio
-async def test_database_failure_compensates_unpin_and_preserves_prior_record():
-    old_pin = {"chat_id": 42, "message_id": 400, "muted_until": 9000}
-    repo = PinRepository(pin=old_pin, fail_write=True)
-    telegram, scheduler = Telegram(), Scheduler()
+async def test_database_failure_compensates_unpin_and_preserves_prior_operation():
+    repo, scheduler = PinRepository(fail_write=True), Scheduler()
+    old_service = service(repo=repo, scheduler=scheduler)
+    old_service.pin_repository.fail_write = False
+    await old_service.set_global_mute(42)
+    old_pin = repo.pin
+    old_operations = dict(repo.operations)
+    repo.fail_write = True
+    telegram = Telegram()
 
     with pytest.raises(RuntimeError):
         await service(telegram=telegram, repo=repo, scheduler=scheduler).set_global_mute(42)
 
     assert telegram.unpinned == [(42, 501)]
     assert repo.pin == old_pin
-    assert scheduler.scheduled == []
+    assert repo.operations == old_operations
 
 
 @pytest.mark.asyncio
-async def test_failed_compensation_keeps_prior_record_for_recovery():
-    old_pin = {"chat_id": 42, "message_id": 400, "muted_until": 9000}
-    repo = PinRepository(pin=old_pin, fail_write=True)
-    telegram = Telegram(unpin_error=RuntimeError("unpin"))
-
-    with pytest.raises(RuntimeError):
-        await service(telegram=telegram, repo=repo).set_global_mute(42)
-
-    assert repo.pin == old_pin
-
-
-@pytest.mark.asyncio
-async def test_scheduler_failure_keeps_persisted_pin_for_restart_recovery():
+async def test_scheduler_failure_keeps_operation_and_current_pointer_for_restore():
     repo, scheduler = PinRepository(), Scheduler(fail=True)
     with pytest.raises(RuntimeError):
         await service(repo=repo, scheduler=scheduler).set_global_mute(42)
     assert repo.pin is not None
+    assert repo.pin["operation_id"] in repo.operations
 
 
 @pytest.mark.asyncio
-async def test_extension_replaces_record_and_schedule_without_duplicate():
+async def test_extension_keeps_old_operation_and_schedules_new_operation():
     telegram, repo, scheduler, mute = Telegram(), PinRepository(), Scheduler(), Mute()
     settings = service(telegram=telegram, repo=repo, scheduler=scheduler, mute=mute)
 
     await settings.set_global_mute(42)
+    old_operation_id = repo.pin["operation_id"]
     await settings.set_global_mute(42)
+    new_operation_id = repo.pin["operation_id"]
 
-    assert len(scheduler.scheduled) == 2
+    assert old_operation_id != new_operation_id
+    assert set(repo.operations) == {old_operation_id, new_operation_id}
+    assert [item[0] for item in scheduler.scheduled] == [old_operation_id, new_operation_id]
     assert repo.pin["message_id"] == 502
-    assert repo.pin["muted_until"] == scheduler.scheduled[-1][3]
     assert telegram.unpinned == [(42, 501)]
 
 
 @pytest.mark.asyncio
-async def test_clear_cancels_unpins_and_deletes_record():
-    repo = PinRepository(pin={"chat_id": 42, "message_id": 501, "muted_until": 9000})
-    telegram, scheduler = Telegram(), Scheduler()
+async def test_clear_unpins_then_removes_and_cancels_only_current_operation():
+    repo, scheduler, telegram = PinRepository(), Scheduler(), Telegram()
+    settings = service(telegram=telegram, repo=repo, scheduler=scheduler)
+    await settings.set_global_mute(42)
+    operation_id = repo.pin["operation_id"]
 
-    await service(telegram=telegram, repo=repo, scheduler=scheduler).clear_global_mute(42)
+    await settings.clear_global_mute(42)
 
-    assert scheduler.cancelled == [42]
     assert telegram.unpinned == [(42, 501)]
+    assert scheduler.cancelled == [operation_id]
     assert repo.pin is None
-    assert repo.deleted == 1
+    assert operation_id not in repo.operations
 
 
 @pytest.mark.asyncio
-async def test_clear_preserves_pin_record_on_temporary_unpin_failure():
-    repo = PinRepository(pin={"chat_id": 42, "message_id": 501, "muted_until": 9000})
-    telegram = Telegram(unpin_error=RuntimeError("network"))
+async def test_clear_preserves_operation_and_schedule_on_temporary_unpin_failure():
+    repo, scheduler, telegram = PinRepository(), Scheduler(), Telegram()
+    settings = service(telegram=telegram, repo=repo, scheduler=scheduler)
+    await settings.set_global_mute(42)
+    operation_id = repo.pin["operation_id"]
+    telegram.unpin_error = RuntimeError("network")
 
-    await service(telegram=telegram, repo=repo).clear_global_mute(42)
+    await settings.clear_global_mute(42)
 
-    assert repo.pin is not None
-    assert repo.deleted == 0
+    assert operation_id in repo.operations
+    assert scheduler.cancelled == []
 
 
 @pytest.mark.asyncio
-async def test_clear_deletes_record_when_message_is_already_absent():
-    repo = PinRepository(pin={"chat_id": 42, "message_id": 501, "muted_until": 9000})
-    telegram = Telegram(unpin_error=TelegramBadRequest(object(), "not pinned"))
+async def test_clear_deletes_operation_when_message_is_already_absent():
+    repo, scheduler = PinRepository(), Scheduler()
+    settings = service(
+        telegram=Telegram(unpin_error=TelegramBadRequest(object(), "not pinned")),
+        repo=repo,
+        scheduler=scheduler,
+    )
+    await settings.set_global_mute(42)
+    operation_id = repo.pin["operation_id"]
 
-    await service(telegram=telegram, repo=repo).clear_global_mute(42)
+    await settings.clear_global_mute(42)
 
     assert repo.pin is None
-    assert repo.deleted == 1
+    assert repo.operations == {}
+    assert scheduler.cancelled == [operation_id]

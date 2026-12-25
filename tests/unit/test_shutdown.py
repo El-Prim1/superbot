@@ -14,24 +14,61 @@ def _free_port() -> int:
 
 
 @pytest.mark.asyncio
-async def test_graceful_shutdown(monkeypatch):
+async def test_application_wires_routers_and_shuts_down_in_dependency_order(monkeypatch):
     port = _free_port()
     monkeypatch.setattr(main_module, "PORT", port)
-
+    monkeypatch.setattr(main_module, "DATABASE_URL", "postgresql://test")
+    lifecycle = []
     stop_polling = asyncio.Event()
+    created_dispatchers = []
 
-    async def fake_delete_webhook(self, *args, **kwargs):
-        return True
+    class FakePool:
+        async def close(self):
+            lifecycle.append("pool-stop")
 
-    async def fake_start_polling(self, *args, **kwargs):
+    class FakeSession:
+        async def close(self):
+            lifecycle.append("bot-stop")
+
+    class FakeBot:
+        def __init__(self, token):
+            self.session = FakeSession()
+            lifecycle.append("bot-start")
+
+        async def delete_webhook(self):
+            lifecycle.append("webhook-deleted")
+
+    class FakeScheduler:
+        def __init__(self, repository, telegram, settings):
+            self.repository = repository
+
+        async def start(self):
+            lifecycle.append("scheduler-start")
+
+        async def stop(self):
+            lifecycle.append("scheduler-stop")
+
+    async def fake_create_pool(dsn):
+        lifecycle.append("pool-start")
+        return FakePool()
+
+    async def fake_migrations(pool):
+        lifecycle.append("migrations")
+
+    async def fake_start_polling(self, bot):
+        created_dispatchers.append(self)
+        lifecycle.append("polling-start")
         await stop_polling.wait()
 
-    monkeypatch.setattr(main_module.Bot, "delete_webhook", fake_delete_webhook)
+    monkeypatch.setattr(main_module, "Bot", FakeBot)
+    monkeypatch.setattr(main_module, "create_pool", fake_create_pool)
+    monkeypatch.setattr(main_module, "run_migrations", fake_migrations)
+    monkeypatch.setattr(main_module, "close_pool", lambda pool: pool.close())
+    monkeypatch.setattr(main_module, "ZovBotScheduler", FakeScheduler)
     monkeypatch.setattr(main_module.Dispatcher, "start_polling", fake_start_polling)
 
     main_task = asyncio.create_task(main_module.main())
 
-    # Подождать запуска HTTP-сервера и убедиться, что /health отвечает.
     async def wait_for_health():
         async with aiohttp.ClientSession() as http:
             while True:
@@ -39,26 +76,71 @@ async def test_graceful_shutdown(monkeypatch):
                     async with http.get(
                         f"http://127.0.0.1:{port}/health",
                         timeout=aiohttp.ClientTimeout(total=1),
-                    ) as resp:
-                        if resp.status == 200:
+                    ) as response:
+                        if response.status == 200:
                             return
-                except Exception:
-                    pass
-                await asyncio.sleep(0.05)
+                except (aiohttp.ClientError, TimeoutError):
+                    await asyncio.sleep(0.05)
 
     await asyncio.wait_for(wait_for_health(), timeout=5)
-
-    async with aiohttp.ClientSession() as http:
-        async with http.get(f"http://127.0.0.1:{port}/health") as resp:
-            assert resp.status == 200
-            assert await resp.text() == "OK"
-
-    # Сигнал завершения: polling останавливается, сервер и сессия освобождаются.
+    assert lifecycle.index("scheduler-start") < lifecycle.index("polling-start")
     stop_polling.set()
     await asyncio.wait_for(main_task, timeout=5)
 
-    # HTTP-сервер остановлен: соединение к порту отклоняется.
+    assert len(created_dispatchers) == 1
+    assert [router.name for router in created_dispatchers[0].sub_routers] == [
+        "group",
+        "private",
+    ]
+    assert lifecycle.index("scheduler-stop") < lifecycle.index("bot-stop")
+    assert lifecycle.index("bot-stop") < lifecycle.index("pool-stop")
+
     async with aiohttp.ClientSession() as http:
         with pytest.raises((aiohttp.ClientConnectorError, OSError)):
-            async with http.get(f"http://127.0.0.1:{port}/health"):
-                pass
+            await http.get(f"http://127.0.0.1:{port}/health")
+
+
+@pytest.mark.asyncio
+async def test_scheduler_start_failure_closes_bot_and_pool(monkeypatch):
+    events = []
+
+    class FakePool:
+        async def close(self):
+            events.append("pool-stop")
+
+    class FakeSession:
+        async def close(self):
+            events.append("bot-stop")
+
+    class FakeBot:
+        def __init__(self, token):
+            self.session = FakeSession()
+
+    class FailedScheduler:
+        def __init__(self, repository, telegram, settings):
+            pass
+
+        async def start(self):
+            events.append("scheduler-start")
+            raise RuntimeError("scheduler startup failed")
+
+        async def stop(self):
+            events.append("scheduler-stop")
+
+    async def create_pool(dsn):
+        return FakePool()
+
+    async def migrations(pool):
+        return None
+
+    monkeypatch.setattr(main_module, "DATABASE_URL", "postgresql://test")
+    monkeypatch.setattr(main_module, "Bot", FakeBot)
+    monkeypatch.setattr(main_module, "create_pool", create_pool)
+    monkeypatch.setattr(main_module, "run_migrations", migrations)
+    monkeypatch.setattr(main_module, "close_pool", lambda pool: pool.close())
+    monkeypatch.setattr(main_module, "ZovBotScheduler", FailedScheduler)
+
+    with pytest.raises(RuntimeError, match="scheduler startup failed"):
+        await main_module.main()
+
+    assert events == ["scheduler-start", "scheduler-stop", "bot-stop", "pool-stop"]

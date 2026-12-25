@@ -317,7 +317,7 @@ async def get_global_mute_pin(
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT chat_id, message_id, muted_until
+            SELECT chat_id, message_id, muted_until, operation_id
             FROM global_mute_pins
             WHERE user_id = $1
             """,
@@ -410,6 +410,57 @@ async def create_global_mute_unpin_operation(
                 muted_until,
                 operation_id,
             )
+
+
+async def create_global_mute_unpin_operation_for_user(
+    pool: asyncpg.Pool,
+    user_id: int,
+    chat_id: int,
+    message_id: int,
+    muted_until: int,
+    *,
+    now: int | None = None,
+) -> str:
+    operation_id = str(uuid4())
+    await create_global_mute_unpin_operation(
+        pool,
+        operation_id,
+        user_id,
+        chat_id,
+        message_id,
+        muted_until,
+        now=now,
+    )
+    return operation_id
+
+
+async def delete_pending_global_mute_unpin_operation(
+    pool: asyncpg.Pool,
+    operation_id: str,
+) -> bool:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            operation = await conn.fetchrow(
+                """
+                SELECT user_id
+                FROM global_mute_unpin_operations
+                WHERE operation_id = $1 AND status = 'pending'
+                FOR UPDATE
+                """,
+                operation_id,
+            )
+            if operation is None:
+                return False
+            await conn.execute(
+                "DELETE FROM global_mute_unpin_operations WHERE operation_id = $1",
+                operation_id,
+            )
+            await conn.execute(
+                "DELETE FROM global_mute_pins WHERE user_id = $1 AND operation_id = $2",
+                operation["user_id"],
+                operation_id,
+            )
+    return True
 
 
 async def get_global_mute_unpin_operation(

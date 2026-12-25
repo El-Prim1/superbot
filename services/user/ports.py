@@ -31,26 +31,26 @@ class UserTelegramReadPort(Protocol):
 
 
 class UserMutePinRepositoryPort(Protocol):
-    async def set_global_mute_pin(
+    async def create_global_mute_unpin_operation_for_user(
         self,
         user_id: int,
         chat_id: int,
         message_id: int,
         muted_until: int,
-    ) -> None: ...
+    ) -> str: ...
 
     async def get_global_mute_pin(self, user_id: int) -> dict | None: ...
 
     async def delete_global_mute_pin(self, user_id: int) -> None: ...
 
+    async def delete_pending_global_mute_unpin_operation(
+        self, operation_id: str
+    ) -> bool: ...
+
 
 class GlobalMuteSchedulerPort(Protocol):
     def schedule_global_mute_unpin(
-        self,
-        user_id: int,
-        chat_id: int,
-        message_id: int,
-        muted_until: int,
+        self, operation_id: str, next_attempt_at: int
     ) -> None: ...
 
-    def cancel_global_mute_unpin(self, user_id: int) -> None: ...
+    def cancel_global_mute_unpin(self, operation_id: str) -> None: ...

@@ -250,17 +250,6 @@ def create_group_router(
 ) -> Router:
     router = Router(name="group")
 
-    @router.message(F.chat.type.in_(GROUP_CHAT_TYPES))
-    async def group_message(message: Message, bot: Bot) -> None:
-        await handle_group_message(
-            message,
-            bot,
-            orchestrator=orchestrator,
-            mute=mute,
-            membership=membership,
-            bot_username=bot_username,
-        )
-
     @router.message(F.chat.type.in_(GROUP_CHAT_TYPES), F.new_chat_members)
     async def new_members(message: Message, bot: Bot) -> None:
         await handle_new_chat_members(message, bot, membership=membership)
@@ -280,5 +269,16 @@ def create_group_router(
     @router.message(F.chat.type.in_(GROUP_CHAT_TYPES), F.left_chat_member)
     async def left_member(message: Message) -> None:
         await handle_left_chat_member(message, membership=membership)
+
+    @router.message(F.chat.type.in_(GROUP_CHAT_TYPES))
+    async def group_message(message: Message, bot: Bot) -> None:
+        await handle_group_message(
+            message,
+            bot,
+            orchestrator=orchestrator,
+            mute=mute,
+            membership=membership,
+            bot_username=bot_username,
+        )
 
     return router

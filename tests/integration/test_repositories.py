@@ -24,6 +24,8 @@ from infrastructure.db.repositories import (
     get_pending_global_mute_pins,
     delete_global_mute_pin,
     create_global_mute_unpin_operation,
+    create_global_mute_unpin_operation_for_user,
+    delete_pending_global_mute_unpin_operation,
     get_global_mute_unpin_operation,
     get_pending_global_mute_unpin_operations,
     get_pending_global_mute_unpin_operations_for_user,
@@ -1263,6 +1265,7 @@ async def test_get_global_mute_pin_existing(clean_db):
         "chat_id": 100,
         "message_id": 111,
         "muted_until": 1000,
+        "operation_id": "legacy:42",
     }
 
 
@@ -1358,6 +1361,43 @@ async def test_delete_global_mute_pin_nonexistent(clean_db):
         999,
     )
     assert count == 0
+
+
+async def test_new_global_mute_operations_have_unique_ids_and_keep_old_operations(clean_db):
+    pool = clean_db
+    first = await create_global_mute_unpin_operation_for_user(
+        pool, 42, 100, 501, 1000, now=100
+    )
+    second = await create_global_mute_unpin_operation_for_user(
+        pool, 42, 100, 502, 2000, now=200
+    )
+
+    assert first != second
+    assert await get_global_mute_unpin_operation(pool, first) is not None
+    assert await get_global_mute_unpin_operation(pool, second) is not None
+    current = await get_current_global_mute_pin(pool, 42)
+    assert current == {
+        "user_id": 42,
+        "chat_id": 100,
+        "message_id": 502,
+        "muted_until": 2000,
+        "operation_id": second,
+    }
+
+
+async def test_delete_pending_operation_is_operation_scoped(clean_db):
+    pool = clean_db
+    old = await create_global_mute_unpin_operation_for_user(
+        pool, 42, 100, 601, 1000, now=100
+    )
+    current = await create_global_mute_unpin_operation_for_user(
+        pool, 42, 100, 602, 2000, now=200
+    )
+
+    assert await delete_pending_global_mute_unpin_operation(pool, old) is True
+    assert await get_global_mute_unpin_operation(pool, old) is None
+    assert await get_global_mute_unpin_operation(pool, current) is not None
+    assert (await get_current_global_mute_pin(pool, 42))["operation_id"] == current
 
 
 async def test_add_dm_user_new(clean_db):

@@ -91,7 +91,7 @@ class UserSettingsService:
         )
 
         try:
-            await self.pin_repository.set_global_mute_pin(
+            operation_id = await self.pin_repository.create_global_mute_unpin_operation_for_user(
                 user_id,
                 user_id,
                 message_id,
@@ -107,9 +107,7 @@ class UserSettingsService:
 
         try:
             self.scheduler.schedule_global_mute_unpin(
-                user_id,
-                user_id,
-                message_id,
+                operation_id,
                 muted_until,
             )
         except Exception:
@@ -128,11 +126,10 @@ class UserSettingsService:
 
     async def clear_global_mute(self, user_id: int) -> None:
         await self.mute.clear_global_mute(user_id)
-        if self.scheduler is not None:
-            self.scheduler.cancel_global_mute_unpin(user_id)
         if self.pin_repository is not None:
             pin = await self.pin_repository.get_global_mute_pin(user_id)
             if pin:
+                operation_id = str(pin.get("operation_id", ""))
                 try:
                     await self.telegram.unpin_chat_message(
                         int(pin["chat_id"]),
@@ -144,7 +141,15 @@ class UserSettingsService:
                     return
                 except Exception:
                     return
-                await self.pin_repository.delete_global_mute_pin(user_id)
+                removed = await self.pin_repository.delete_pending_global_mute_unpin_operation(
+                    operation_id
+                )
+                if removed:
+                    if self.scheduler is not None:
+                        self.scheduler.cancel_global_mute_unpin(operation_id)
+                    return
+                # An operation already claimed by the scheduler retains its lease
+                # and durable state; its completion owns cleanup of the pointer.
 
 
 def build_main_menu_text() -> str:
