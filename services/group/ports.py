@@ -1,6 +1,8 @@
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
+from domain.group.models import ConveneUser
+
 
 class ConveneStatePort(Protocol):
     async def try_start_convene(
@@ -28,3 +30,12 @@ class ConveneParticipantsPort(Protocol):
     ) -> Sequence[Mapping[str, object]]: ...
 
     async def get_dm_user_ids(self) -> Sequence[int]: ...
+
+
+class ConveneTelegramPort(Protocol):
+    async def send_group_chunk(
+        self,
+        chat_id: int,
+        reason: str | None,
+        users: tuple[ConveneUser, ...],
+    ) -> object: ...
