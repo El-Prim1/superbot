@@ -15,6 +15,7 @@ from infrastructure.db.repositories import (
     get_global_mute,
     clear_global_mute,
     clear_global_mute_for_chat,
+    remove_global_mute_for_chat,
     is_global_mute_cleared_for_chat,
     set_global_mute_pin,
     get_global_mute_pin,
@@ -869,6 +870,23 @@ async def test_clear_global_mute_for_chat_existing(clean_db):
         100,
     )
     assert count == 1
+
+
+async def test_remove_global_mute_for_chat(clean_db):
+    """remove_global_mute_for_chat deletes only the selected exception."""
+    pool = clean_db
+
+    await pool.execute(
+        "INSERT INTO global_mute_chat_exceptions (user_id, chat_id) VALUES ($1, $2), ($1, $3)",
+        42,
+        100,
+        200,
+    )
+
+    await remove_global_mute_for_chat(pool, user_id=42, chat_id=100)
+
+    assert await is_global_mute_cleared_for_chat(pool, 42, 100) is False
+    assert await is_global_mute_cleared_for_chat(pool, 42, 200) is True
 
 
 async def test_is_global_mute_cleared_for_chat_true(clean_db):

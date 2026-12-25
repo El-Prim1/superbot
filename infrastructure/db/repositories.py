@@ -205,6 +205,22 @@ async def clear_global_mute_for_chat(
         )
 
 
+async def remove_global_mute_for_chat(
+    pool: asyncpg.Pool,
+    user_id: int,
+    chat_id: int,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            DELETE FROM global_mute_chat_exceptions
+            WHERE user_id = $1 AND chat_id = $2
+            """,
+            user_id,
+            chat_id,
+        )
+
+
 async def is_global_mute_cleared_for_chat(
     pool: asyncpg.Pool,
     user_id: int,
