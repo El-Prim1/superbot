@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNotFound
 
 from config.settings import (
     SCHEDULER_TIMEZONE,
@@ -132,7 +132,7 @@ class ZovBotScheduler:
                 muted_until,
                 tz=ZoneInfo(self._config.timezone),
             ),
-            args=[user_id, chat_id, message_id],
+            args=[user_id, chat_id, message_id, muted_until],
             id=self._unpin_job_id(user_id),
             replace_existing=True,
         )
@@ -152,18 +152,41 @@ class ZovBotScheduler:
         user_id: int,
         chat_id: int,
         message_id: int,
+        scheduled_until: int,
     ) -> None:
         pin = await self._repository.get_global_mute_pin(user_id)
-        if not pin or int(pin["message_id"]) != message_id:
+        if not pin:
+            return
+        if (
+            int(pin["chat_id"]) != chat_id
+            or int(pin["message_id"]) != message_id
+            or int(pin["muted_until"]) != scheduled_until
+        ):
+            logger.info("Ignoring stale global mute unpin job for user %s", user_id)
+            return
+
+        current_until = await self._repository.get_global_mute(user_id)
+        if current_until > scheduled_until:
+            logger.info(
+                "Ignoring expired global mute job after mute extension for user %s",
+                user_id,
+            )
             return
         try:
             await self._telegram.unpin_chat_message(chat_id, message_id)
+        except (TelegramBadRequest, TelegramNotFound) as exc:
+            logger.info(
+                "Global mute message for user %s is already absent: %s",
+                user_id,
+                exc,
+            )
         except TelegramAPIError as exc:
             logger.warning(
                 "Failed to unpin global mute message for user %s: %s",
                 user_id,
                 exc,
             )
+            return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -171,6 +194,7 @@ class ZovBotScheduler:
                 "Unexpected error unpinning global mute message for user %s",
                 user_id,
             )
+            return
         await self._repository.delete_global_mute_pin(user_id)
 
     async def _restore_global_mute_pins(self) -> None:
@@ -181,7 +205,12 @@ class ZovBotScheduler:
             message_id = int(pin["message_id"])
             muted_until = int(pin["muted_until"])
             if muted_until <= now:
-                await self._unpin_global_mute(user_id, chat_id, message_id)
+                await self._unpin_global_mute(
+                    user_id,
+                    chat_id,
+                    message_id,
+                    muted_until,
+                )
             else:
                 self.schedule_global_mute_unpin(
                     user_id,
