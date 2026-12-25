@@ -9,7 +9,14 @@ from zoneinfo import ZoneInfo
 
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNotFound
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramNotFound,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 
 from config.settings import (
     SCHEDULER_TIMEZONE,
@@ -51,6 +58,9 @@ class ZovBotScheduler:
 
     WEEKLY_JOB_ID = "zovbot:weekly_reminders"
     UNPIN_JOB_PREFIX = "zovbot:global_mute_unpin:"
+    UNPIN_MAX_ATTEMPTS = 5
+    RETRY_BASE_SECONDS = 5
+    RETRY_MAX_SECONDS = 300
 
     def __init__(
         self,
@@ -114,10 +124,8 @@ class ZovBotScheduler:
 
     def schedule_global_mute_unpin(
         self,
-        user_id: int,
-        chat_id: int,
-        message_id: int,
-        muted_until: int,
+        operation_id: str,
+        next_attempt_at: int,
     ) -> None:
         if not self._scheduler.running:
             logger.warning(
@@ -129,95 +137,100 @@ class ZovBotScheduler:
             self._unpin_global_mute,
             "date",
             run_date=datetime.fromtimestamp(
-                muted_until,
+                max(next_attempt_at, int(self._clock())),
                 tz=ZoneInfo(self._config.timezone),
             ),
-            args=[user_id, chat_id, message_id, muted_until],
-            id=self._unpin_job_id(user_id),
+            args=[operation_id],
+            id=self._unpin_job_id(operation_id),
             replace_existing=True,
         )
 
-    def cancel_global_mute_unpin(self, user_id: int) -> None:
+    def cancel_global_mute_unpin(self, operation_id: str) -> None:
         if not self._scheduler.running:
             return
         try:
-            self._scheduler.remove_job(self._unpin_job_id(user_id))
+            self._scheduler.remove_job(self._unpin_job_id(operation_id))
         except JobLookupError:
             return
         except Exception:
-            logger.exception("Failed to cancel global mute unpin job for user %s", user_id)
+            logger.exception("Failed to cancel global mute unpin operation %s", operation_id)
 
-    async def _unpin_global_mute(
-        self,
-        user_id: int,
-        chat_id: int,
-        message_id: int,
-        scheduled_until: int,
-    ) -> None:
-        pin = await self._repository.get_global_mute_pin(user_id)
-        if not pin:
+    async def _unpin_global_mute(self, operation_id: str) -> None:
+        operation = await self._repository.get_global_mute_unpin_operation(operation_id)
+        if not operation or operation["status"] == "failed":
             return
-        if (
-            int(pin["chat_id"]) != chat_id
-            or int(pin["message_id"]) != message_id
-            or int(pin["muted_until"]) != scheduled_until
-        ):
-            logger.info("Ignoring stale global mute unpin job for user %s", user_id)
+        claimed = await self._repository.claim_global_mute_unpin_operation(
+            operation_id,
+            now=int(self._clock()),
+        )
+        if claimed is None:
             return
-
-        current_until = await self._repository.get_global_mute(user_id)
-        if current_until > scheduled_until:
-            logger.info(
-                "Ignoring expired global mute job after mute extension for user %s",
-                user_id,
-            )
-            return
+        claim_time = int(claimed["processing_at"])
+        chat_id = int(claimed["chat_id"])
+        message_id = int(claimed["message_id"])
         try:
             await self._telegram.unpin_chat_message(chat_id, message_id)
-        except (TelegramBadRequest, TelegramNotFound) as exc:
-            logger.info(
-                "Global mute message for user %s is already absent: %s",
-                user_id,
-                exc,
-            )
-        except TelegramAPIError as exc:
-            logger.warning(
-                "Failed to unpin global mute message for user %s: %s",
-                user_id,
-                exc,
-            )
-            return
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception(
-                "Unexpected error unpinning global mute message for user %s",
-                user_id,
-            )
+        except (TelegramNotFound, TelegramBadRequest) as exc:
+            if isinstance(exc, TelegramBadRequest) and not _message_absent(exc):
+                await self._record_permanent_failure(operation_id, claim_time, exc)
+                return
+            await self._repository.complete_global_mute_unpin_operation(operation_id, claim_time)
             return
-        await self._repository.delete_global_mute_pin(user_id)
+        except TelegramRetryAfter as exc:
+            await self._retry_operation(operation_id, claim_time, exc, float(exc.retry_after))
+            return
+        except (TelegramNetworkError, TelegramServerError) as exc:
+            exponent = max(0, int(claimed["attempt_count"]) - 1)
+            delay = min(self.RETRY_BASE_SECONDS * (2**exponent), self.RETRY_MAX_SECONDS)
+            await self._retry_operation(operation_id, claim_time, exc, delay)
+            return
+        except TelegramAPIError as exc:
+            await self._record_permanent_failure(operation_id, claim_time, exc)
+            return
+        await self._repository.complete_global_mute_unpin_operation(operation_id, claim_time)
+
+    async def _retry_operation(
+        self,
+        operation_id: str,
+        processing_at: int,
+        error: Exception,
+        delay: float,
+    ) -> None:
+        next_attempt = int(self._clock() + delay)
+        updated = await self._repository.return_global_mute_unpin_operation_to_pending(
+            operation_id,
+            processing_at,
+            next_attempt,
+            str(error),
+            now=int(self._clock()),
+            max_attempts=self.UNPIN_MAX_ATTEMPTS,
+        )
+        if not updated:
+            return
+        operation = await self._repository.get_global_mute_unpin_operation(operation_id)
+        if operation and operation["status"] == "pending":
+            self.schedule_global_mute_unpin(operation_id, next_attempt)
+
+    async def _record_permanent_failure(
+        self, operation_id: str, processing_at: int, error: Exception
+    ) -> None:
+        await self._repository.fail_global_mute_unpin_operation(
+            operation_id,
+            processing_at,
+            str(error),
+            now=int(self._clock()),
+        )
 
     async def _restore_global_mute_pins(self) -> None:
         now = int(self._clock())
-        for pin in await self._repository.get_pending_global_mute_pins():
-            user_id = int(pin["user_id"])
-            chat_id = int(pin["chat_id"])
-            message_id = int(pin["message_id"])
-            muted_until = int(pin["muted_until"])
-            if muted_until <= now:
-                await self._unpin_global_mute(
-                    user_id,
-                    chat_id,
-                    message_id,
-                    muted_until,
-                )
-            else:
-                self.schedule_global_mute_unpin(
-                    user_id,
-                    chat_id,
-                    message_id,
-                    muted_until,
-                )
+        await self._repository.recover_expired_global_mute_unpin_operations(now=now)
+        for operation in await self._repository.get_pending_global_mute_unpin_operations():
+            self.schedule_global_mute_unpin(
+                str(operation["operation_id"]),
+                int(operation["next_attempt_at"]),
+            )
 
     async def _send_weekly_reminders(self) -> None:
         for user_id in await self._repository.get_dm_user_ids():
@@ -252,5 +265,10 @@ class ZovBotScheduler:
                 logger.exception("Unexpected weekly reminder error for user %s", user_id)
             await self._sleep(self._delay())
 
-    def _unpin_job_id(self, user_id: int) -> str:
-        return f"{self.UNPIN_JOB_PREFIX}{user_id}"
+    def _unpin_job_id(self, operation_id: str) -> str:
+        return f"{self.UNPIN_JOB_PREFIX}{operation_id}"
+
+
+def _message_absent(error: TelegramBadRequest) -> bool:
+    message = str(error).lower()
+    return "message to unpin not found" in message or "message is not pinned" in message
