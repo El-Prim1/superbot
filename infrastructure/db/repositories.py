@@ -420,7 +420,8 @@ async def get_global_mute_unpin_operation(
         row = await conn.fetchrow(
             """
             SELECT operation_id, user_id, chat_id, message_id, muted_until,
-                   next_attempt_at, created_at, status, processing_at
+                   next_attempt_at, created_at, status, processing_at,
+                   attempt_count, last_error, failed_at
             FROM global_mute_unpin_operations
             WHERE operation_id = $1
             """,
@@ -436,7 +437,8 @@ async def get_pending_global_mute_unpin_operations(
         rows = await conn.fetch(
             """
             SELECT operation_id, user_id, chat_id, message_id, muted_until,
-                   next_attempt_at, created_at, status, processing_at
+                   next_attempt_at, created_at, status, processing_at,
+                   attempt_count, last_error, failed_at
             FROM global_mute_unpin_operations
             WHERE status = 'pending'
             ORDER BY next_attempt_at, operation_id
@@ -453,7 +455,8 @@ async def get_pending_global_mute_unpin_operations_for_user(
         rows = await conn.fetch(
             """
             SELECT operation_id, user_id, chat_id, message_id, muted_until,
-                   next_attempt_at, created_at, status, processing_at
+                   next_attempt_at, created_at, status, processing_at,
+                   attempt_count, last_error, failed_at
             FROM global_mute_unpin_operations
             WHERE user_id = $1 AND status = 'pending'
             ORDER BY next_attempt_at, operation_id
@@ -559,7 +562,7 @@ async def return_global_mute_unpin_operation_to_pending(
                 processing_at = NULL,
                 next_attempt_at = $3,
                 last_error = $5,
-                failed_at = CASE WHEN attempt_count >= $4 THEN $6 ELSE NULL END
+                failed_at = CASE WHEN attempt_count >= $4 THEN $6::BIGINT ELSE NULL END
             WHERE operation_id = $1
               AND status = 'processing'
               AND processing_at = $2
