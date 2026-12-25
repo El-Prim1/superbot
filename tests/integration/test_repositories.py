@@ -1250,7 +1250,11 @@ async def test_get_convene_state_existing(clean_db):
     state = await get_convene_state(pool, chat_id=100)
 
     assert state is not None
-    assert state == {"active": True, "stopped": False, "started_at": 7000}
+    assert state["active"] is True
+    assert state["stopped"] is False
+    assert state["started_at"] == 7000
+    assert state["run_id"]
+    assert state["updated_at"] == 7000
 
 
 async def test_get_convene_state_nonexistent(clean_db):
@@ -1289,7 +1293,11 @@ async def test_set_convene_state_update(clean_db):
     assert count == 1, "UPSERT must not create a duplicate row"
 
     state = await get_convene_state(pool, chat_id=100)
-    assert state == {"active": False, "stopped": True, "started_at": 8000}
+    assert state["active"] is False
+    assert state["stopped"] is True
+    assert state["started_at"] == 8000
+    assert state["run_id"]
+    assert state["updated_at"] == 8000
 
 
 async def test_update_convene_state_only_active(clean_db):
@@ -1347,7 +1355,11 @@ async def test_update_convene_state_no_args(clean_db):
 
     state = await get_convene_state(pool, chat_id=100)
     assert state is not None
-    assert state == {"active": True, "stopped": False, "started_at": 7000}
+    assert state["active"] is True
+    assert state["stopped"] is False
+    assert state["started_at"] == 7000
+    assert state["run_id"]
+    assert state["updated_at"] == 7000
 
 
 async def test_update_convene_state_nonexistent(clean_db):

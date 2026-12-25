@@ -1,4 +1,5 @@
 import time
+from uuid import uuid4
 
 import asyncpg
 
@@ -349,7 +350,7 @@ async def get_convene_state(
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT active, stopped, started_at
+            SELECT active, stopped, started_at, run_id, updated_at
             FROM convene_state
             WHERE chat_id = $1
             """,
@@ -368,14 +369,17 @@ async def set_convene_state(
     async with pool.acquire() as conn:
         await conn.execute(
             """
-            INSERT INTO convene_state (chat_id, active, stopped, started_at)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO convene_state (
+                chat_id, run_id, active, stopped, started_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $5)
             ON CONFLICT (chat_id) DO UPDATE SET
                 active = EXCLUDED.active,
                 stopped = EXCLUDED.stopped,
-                started_at = EXCLUDED.started_at
+                started_at = EXCLUDED.started_at,
+                updated_at = EXCLUDED.updated_at
             """,
             chat_id,
+            uuid4().hex,
             active,
             stopped,
             started_at,
@@ -408,6 +412,193 @@ async def update_convene_state(
 
         query = "UPDATE convene_state SET %s WHERE chat_id = $%d" % (set_clause, len(values))
         await conn.execute(query, *values)
+
+
+async def try_start_convene(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    now: int | None = None,
+    cooldown_seconds: int = 60,
+    run_id: str | None = None,
+) -> dict:
+    """Atomically claim a Convene run for one Telegram group.
+
+    The group row is the serialization point for all Convene state changes.
+    No external operation is performed while this transaction is open.
+    """
+    now = int(time.time()) if now is None else now
+    run_id = run_id or uuid4().hex
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO groups (group_id, created_at)
+                VALUES ($1, $2)
+                ON CONFLICT (group_id) DO NOTHING
+                """,
+                chat_id,
+                now,
+            )
+            await conn.fetchrow(
+                "SELECT group_id FROM groups WHERE group_id = $1 FOR UPDATE",
+                chat_id,
+            )
+
+            state = await conn.fetchrow(
+                """
+                SELECT active, stopped, run_id
+                FROM convene_state
+                WHERE chat_id = $1
+                FOR UPDATE
+                """,
+                chat_id,
+            )
+            if state and state["active"]:
+                return {
+                    "status": "already_active",
+                    "run_id": state["run_id"],
+                }
+
+            last_convene_at = await conn.fetchval(
+                """
+                SELECT last_convene_at
+                FROM convene_cooldown
+                WHERE chat_id = $1
+                FOR UPDATE
+                """,
+                chat_id,
+            )
+            last_convene_at = 0 if last_convene_at is None else int(last_convene_at)
+            remaining = cooldown_seconds - (now - last_convene_at)
+            if remaining > 0:
+                return {
+                    "status": "cooldown",
+                    "remaining": remaining,
+                }
+
+            await conn.execute(
+                """
+                INSERT INTO convene_state (
+                    chat_id, run_id, active, stopped, started_at, updated_at
+                ) VALUES ($1, $2, TRUE, FALSE, $3, $3)
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    run_id = EXCLUDED.run_id,
+                    active = TRUE,
+                    stopped = FALSE,
+                    started_at = EXCLUDED.started_at,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                chat_id,
+                run_id,
+                now,
+            )
+            await conn.execute(
+                """
+                INSERT INTO convene_cooldown (chat_id, last_convene_at)
+                VALUES ($1, $2)
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    last_convene_at = EXCLUDED.last_convene_at
+                """,
+                chat_id,
+                now,
+            )
+
+    return {
+        "status": "started",
+        "run_id": run_id,
+        "started_at": now,
+    }
+
+
+async def stop_convene(pool: asyncpg.Pool, chat_id: int) -> str:
+    """Request stop for the current active Convene run."""
+    now = int(time.time())
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            group_exists = await conn.fetchval(
+                """
+                SELECT 1
+                FROM groups
+                WHERE group_id = $1
+                FOR UPDATE
+                """,
+                chat_id,
+            )
+            if group_exists is None:
+                return "inactive"
+
+            state = await conn.fetchrow(
+                """
+                SELECT active, stopped
+                FROM convene_state
+                WHERE chat_id = $1
+                FOR UPDATE
+                """,
+                chat_id,
+            )
+            if not state or not state["active"]:
+                return "inactive"
+            if state["stopped"]:
+                return "already_stopped"
+
+            await conn.execute(
+                """
+                UPDATE convene_state
+                SET stopped = TRUE, updated_at = $2
+                WHERE chat_id = $1 AND active = TRUE
+                """,
+                chat_id,
+                now,
+            )
+
+    return "stopped"
+
+
+async def finalize_convene(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    run_id: str,
+) -> str:
+    """Finalize only the active run that owns the state row."""
+    now = int(time.time())
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            group_exists = await conn.fetchval(
+                """
+                SELECT 1
+                FROM groups
+                WHERE group_id = $1
+                FOR UPDATE
+                """,
+                chat_id,
+            )
+            if group_exists is None:
+                return "ignored"
+
+            await conn.fetchrow(
+                """
+                SELECT chat_id
+                FROM convene_state
+                WHERE chat_id = $1
+                FOR UPDATE
+                """,
+                chat_id,
+            )
+            result = await conn.execute(
+                """
+                UPDATE convene_state
+                SET active = FALSE, updated_at = $3
+                WHERE chat_id = $1 AND run_id = $2 AND active = TRUE
+                """,
+                chat_id,
+                run_id,
+                now,
+            )
+
+    return "finalized" if result.endswith("1") else "ignored"
 
 
 async def set_mute(
@@ -457,6 +648,51 @@ async def migrate_chat_id(
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            current_time = int(time.time())
+            await conn.execute(
+                """
+                INSERT INTO groups (group_id, created_at)
+                VALUES ($1, $2)
+                ON CONFLICT (group_id) DO NOTHING
+                """,
+                new_chat_id,
+                current_time,
+            )
+            group_ids = sorted({old_chat_id, new_chat_id})
+            await conn.fetch(
+                """
+                SELECT group_id
+                FROM groups
+                WHERE group_id = ANY($1::BIGINT[])
+                ORDER BY group_id
+                FOR UPDATE
+                """,
+                group_ids,
+            )
+
+            state_rows = await conn.fetch(
+                """
+                SELECT chat_id, active, stopped, run_id, started_at, updated_at
+                FROM convene_state
+                WHERE chat_id = ANY($1::BIGINT[])
+                FOR UPDATE
+                """,
+                group_ids,
+            )
+            states_by_chat = {row["chat_id"]: row for row in state_rows}
+            old_state = states_by_chat.get(old_chat_id)
+            new_state = states_by_chat.get(new_chat_id)
+            if (
+                old_state
+                and new_state
+                and old_state["active"]
+                and new_state["active"]
+                and old_state["run_id"] != new_state["run_id"]
+            ):
+                raise RuntimeError(
+                    "Cannot migrate chat IDs with two different active Convene runs"
+                )
+
             # 1. Перенести users с merge-правилами
             await conn.execute(
                 """
@@ -513,17 +749,24 @@ async def migrate_chat_id(
             # 5. Перенести convene_state с merge active/stoped и started_at
             await conn.execute(
                 """
-                INSERT INTO convene_state (chat_id, active, stopped, started_at)
-                SELECT $1, active, stopped, started_at
+                INSERT INTO convene_state (
+                    chat_id, run_id, active, stopped, started_at, updated_at
+                )
+                SELECT $1, run_id, active, stopped, started_at, updated_at
                 FROM convene_state
                 WHERE chat_id = $2
                 ON CONFLICT (chat_id) DO UPDATE SET
+                    run_id = CASE
+                        WHEN convene_state.active THEN convene_state.run_id
+                        ELSE excluded.run_id
+                    END,
                     active = convene_state.active OR excluded.active,
                     stopped = convene_state.stopped OR excluded.stopped,
                     started_at = CASE
                         WHEN convene_state.active = TRUE THEN convene_state.started_at
                         ELSE excluded.started_at
-                    END
+                    END,
+                    updated_at = GREATEST(convene_state.updated_at, excluded.updated_at)
                 """,
                 new_chat_id,
                 old_chat_id,
@@ -551,5 +794,9 @@ async def migrate_chat_id(
             # 8. Удалить global_mute_chat_exceptions со старым chat_id
             await conn.execute(
                 "DELETE FROM global_mute_chat_exceptions WHERE chat_id = $1",
+                old_chat_id,
+            )
+            await conn.execute(
+                "DELETE FROM groups WHERE group_id = $1",
                 old_chat_id,
             )

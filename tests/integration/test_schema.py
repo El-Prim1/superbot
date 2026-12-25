@@ -49,9 +49,11 @@ EXPECTED_COLUMNS = {
     "convene_cooldown": {"chat_id": "bigint", "last_convene_at": "bigint"},
     "convene_state": {
         "chat_id": "bigint",
+        "run_id": "text",
         "active": "boolean",
         "stopped": "boolean",
         "started_at": "bigint",
+        "updated_at": "bigint",
     },
     "global_mute_pins": {
         "user_id": "bigint",
@@ -97,6 +99,11 @@ async def pg_pool():
 async def clean_db(pg_pool):
     """Provide a pool with migrations already applied."""
     await run_migrations(pg_pool)
+    async with pg_pool.acquire() as conn:
+        await conn.executemany(
+            "INSERT INTO groups (group_id, created_at) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            [(group_id, 1) for group_id in (100, 200, 300, 400, 999)],
+        )
     yield pg_pool
 
 
@@ -214,6 +221,27 @@ class TestSchemaCreation:
             )
             found = any("mode" in r["pg_get_constraintdef"] for r in rows)
             assert found, "users.mode CHECK constraint missing"
+
+    async def test_convene_group_foreign_keys(self, clean_db):
+        async with clean_db.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT conname, conrelid::regclass::text AS table_name,
+                       confrelid::regclass::text AS referenced_table
+                FROM pg_constraint
+                WHERE conname IN (
+                    'convene_state_groups_fk',
+                    'convene_cooldown_groups_fk'
+                )
+                """
+            )
+        assert {
+            (row["table_name"], row["referenced_table"])
+            for row in rows
+        } == {
+            ("convene_state", "groups"),
+            ("convene_cooldown", "groups"),
+        }
 
 
 class TestMigrations:
