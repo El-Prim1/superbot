@@ -522,9 +522,9 @@ async def recover_expired_global_mute_unpin_operations(
             """
             UPDATE global_mute_unpin_operations
             SET status = 'pending', processing_at = NULL,
-                next_attempt_at = LEAST(next_attempt_at, $1)
+                next_attempt_at = LEAST(next_attempt_at, $1::BIGINT)
             WHERE status = 'processing'
-              AND processing_at <= $1 - $2
+              AND processing_at <= $1::BIGINT - $2::BIGINT
             """,
             current_time,
             lease_seconds,

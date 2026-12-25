@@ -104,7 +104,7 @@ async def test_operation_creation_rolls_back_with_current_pointer(clean_db):
 
 async def test_claim_is_atomic_and_expired_processing_can_be_recovered(clean_db):
     pool = clean_db
-    await create_global_mute_unpin_operation(pool, "claim-op", 42, 100, 1004, 4000, now=3900)
+    await create_global_mute_unpin_operation(pool, "claim-op", 42, 100, 1004, 3900, now=3900)
 
     claimed = await asyncio.gather(
         claim_global_mute_unpin_operation(pool, "claim-op", now=3900),
@@ -121,7 +121,7 @@ async def test_claim_is_atomic_and_expired_processing_can_be_recovered(clean_db)
 
 async def test_non_expired_processing_operation_is_untouched(clean_db):
     pool = clean_db
-    await create_global_mute_unpin_operation(pool, "lease-op", 42, 100, 1005, 5000, now=4900)
+    await create_global_mute_unpin_operation(pool, "lease-op", 42, 100, 1005, 4900, now=4900)
     claimed = await claim_global_mute_unpin_operation(pool, "lease-op", now=4900)
 
     assert await recover_expired_global_mute_unpin_operations(pool, now=5100) == 0
@@ -132,7 +132,7 @@ async def test_non_expired_processing_operation_is_untouched(clean_db):
 
 async def test_retry_state_requires_current_claim_and_updates_next_attempt(clean_db):
     pool = clean_db
-    await create_global_mute_unpin_operation(pool, "retry-op", 42, 100, 1006, 6000, now=5900)
+    await create_global_mute_unpin_operation(pool, "retry-op", 42, 100, 1006, 5900, now=5900)
     claimed = await claim_global_mute_unpin_operation(pool, "retry-op", now=5900)
 
     assert await return_global_mute_unpin_operation_to_pending(
@@ -146,7 +146,7 @@ async def test_retry_state_requires_current_claim_and_updates_next_attempt(clean
 
 async def test_old_operation_cannot_delete_new_current_pointer(clean_db):
     pool = clean_db
-    await create_global_mute_unpin_operation(pool, "old-op", 42, 100, 1007, 7000, now=6900)
+    await create_global_mute_unpin_operation(pool, "old-op", 42, 100, 1007, 6900, now=6900)
     await create_global_mute_unpin_operation(pool, "new-op", 42, 100, 1008, 8000, now=7900)
     claimed = await claim_global_mute_unpin_operation(pool, "old-op", now=6900)
 
@@ -160,7 +160,7 @@ async def test_old_operation_cannot_delete_new_current_pointer(clean_db):
 
 async def test_completion_and_pointer_deletion_are_atomic(clean_db):
     pool = clean_db
-    await create_global_mute_unpin_operation(pool, "complete-op", 42, 100, 1009, 9000, now=8900)
+    await create_global_mute_unpin_operation(pool, "complete-op", 42, 100, 1009, 8900, now=8900)
     claimed = await claim_global_mute_unpin_operation(pool, "complete-op", now=8900)
     async with pool.acquire() as conn:
         await conn.execute(
