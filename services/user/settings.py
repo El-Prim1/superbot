@@ -4,7 +4,14 @@ from zoneinfo import ZoneInfo
 from dataclasses import dataclass
 
 from services.mute.service import MuteService
-from services.user.ports import UserSettingsRepositoryPort, UserTelegramReadPort
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNotFound
+
+from services.user.ports import (
+    GlobalMuteSchedulerPort,
+    UserMutePinRepositoryPort,
+    UserSettingsRepositoryPort,
+    UserTelegramReadPort,
+)
 
 
 MODE_NAMES = {
@@ -33,6 +40,8 @@ class UserSettingsService:
     repository: UserSettingsRepositoryPort
     telegram: UserTelegramReadPort
     mute: MuteService
+    pin_repository: UserMutePinRepositoryPort | None = None
+    scheduler: GlobalMuteSchedulerPort | None = None
 
     async def register_dm_user(self, user_id: int) -> None:
         await self.repository.add_dm_user(user_id)
@@ -65,7 +74,77 @@ class UserSettingsService:
         return await self.mute.set_per_chat_mute(chat_id, user_id)
 
     async def set_global_mute(self, user_id: int) -> int:
-        return await self.mute.set_global_mute(user_id)
+        muted_until = await self.mute.set_global_mute(user_id)
+        if self.pin_repository is None or self.scheduler is None:
+            return muted_until
+
+        sent = await self.telegram.send_message(
+            user_id,
+            GLOBAL_MUTE_CONFIRMATION_TEXT,
+        )
+        message_id = int(getattr(sent, "message_id"))
+        previous_pin = await self.pin_repository.get_global_mute_pin(user_id)
+        await self.telegram.pin_chat_message(
+            user_id,
+            message_id,
+            disable_notification=True,
+        )
+
+        try:
+            await self.pin_repository.set_global_mute_pin(
+                user_id,
+                user_id,
+                message_id,
+                muted_until,
+            )
+        except Exception:
+            try:
+                await self.telegram.unpin_chat_message(user_id, message_id)
+            except Exception:
+                # Keep the previous durable record when compensation cannot finish.
+                pass
+            raise
+
+        try:
+            self.scheduler.schedule_global_mute_unpin(
+                user_id,
+                user_id,
+                message_id,
+                muted_until,
+            )
+        except Exception:
+            # The durable pin row is restored by scheduler startup.
+            raise
+
+        if previous_pin and int(previous_pin["message_id"]) != message_id:
+            try:
+                await self.telegram.unpin_chat_message(
+                    int(previous_pin["chat_id"]),
+                    int(previous_pin["message_id"]),
+                )
+            except TelegramAPIError:
+                pass
+        return muted_until
+
+    async def clear_global_mute(self, user_id: int) -> None:
+        await self.mute.clear_global_mute(user_id)
+        if self.scheduler is not None:
+            self.scheduler.cancel_global_mute_unpin(user_id)
+        if self.pin_repository is not None:
+            pin = await self.pin_repository.get_global_mute_pin(user_id)
+            if pin:
+                try:
+                    await self.telegram.unpin_chat_message(
+                        int(pin["chat_id"]),
+                        int(pin["message_id"]),
+                    )
+                except (TelegramBadRequest, TelegramNotFound):
+                    pass
+                except TelegramAPIError:
+                    return
+                except Exception:
+                    return
+                await self.pin_repository.delete_global_mute_pin(user_id)
 
 
 def build_main_menu_text() -> str:

@@ -50,7 +50,6 @@ async def handle_settings(message: Message) -> None:
 
 async def handle_global_mute(message: Message, settings: UserSettingsService) -> None:
     await settings.set_global_mute(message.from_user.id)
-    await message.answer(GLOBAL_MUTE_CONFIRMATION_TEXT)
 
 
 async def handle_commands(message: Message) -> None:
