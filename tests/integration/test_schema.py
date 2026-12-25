@@ -29,6 +29,7 @@ EXPECTED_TABLES = {
     "convene_cooldown",
     "convene_state",
     "global_mute_pins",
+    "global_mute_unpin_operations",
     "schema_migrations",
 }
 
@@ -60,6 +61,18 @@ EXPECTED_COLUMNS = {
         "chat_id": "bigint",
         "message_id": "bigint",
         "muted_until": "bigint",
+        "operation_id": "text",
+    },
+    "global_mute_unpin_operations": {
+        "operation_id": "text",
+        "user_id": "bigint",
+        "chat_id": "bigint",
+        "message_id": "bigint",
+        "muted_until": "bigint",
+        "next_attempt_at": "bigint",
+        "created_at": "bigint",
+        "status": "text",
+        "processing_at": "bigint",
     },
     "schema_migrations": {"version": "character varying"},
 }
@@ -73,6 +86,7 @@ PRIMARY_KEYS = {
     "convene_cooldown": ["chat_id"],
     "convene_state": ["chat_id"],
     "global_mute_pins": ["user_id"],
+    "global_mute_unpin_operations": ["operation_id"],
     "schema_migrations": ["version"],
 }
 
@@ -245,6 +259,54 @@ class TestSchemaCreation:
 
 
 class TestMigrations:
+    async def test_pin_operation_migration_backfills_legacy_rows(self, pg_pool):
+        async with pg_pool.acquire() as conn:
+            await conn.execute(
+                "CREATE TABLE schema_migrations (version VARCHAR(64) PRIMARY KEY)"
+            )
+            for version in ("001_initial", "002_convene_state"):
+                sql = (
+                    Path(__file__).parents[2]
+                    / "infrastructure"
+                    / "db"
+                    / "migrations"
+                    / f"{version}.sql"
+                ).read_text(encoding="utf-8")
+                await conn.execute(sql)
+                await conn.execute(
+                    "INSERT INTO schema_migrations (version) VALUES ($1)", version
+                )
+            await conn.execute(
+                """
+                INSERT INTO global_mute_pins (user_id, chat_id, message_id, muted_until)
+                VALUES (42, 100, 1234, 5000)
+                """
+            )
+            migration = (
+                Path(__file__).parents[2]
+                / "infrastructure"
+                / "db"
+                / "migrations"
+                / "003_global_mute_unpin_operations.sql"
+            ).read_text(encoding="utf-8")
+            await conn.execute(migration)
+            row = await conn.fetchrow(
+                """
+                SELECT p.operation_id, o.chat_id, o.message_id, o.muted_until
+                FROM global_mute_pins p
+                JOIN global_mute_unpin_operations o
+                  ON o.operation_id = p.operation_id
+                WHERE p.user_id = 42
+                """
+            )
+
+        assert dict(row) == {
+            "operation_id": "legacy:42",
+            "chat_id": 100,
+            "message_id": 1234,
+            "muted_until": 5000,
+        }
+
     async def test_migration_records_version(self, clean_db):
         async with clean_db.acquire() as conn:
             rows = await conn.fetch("SELECT version FROM schema_migrations ORDER BY version")

@@ -1,3 +1,4 @@
+import asyncio
 import time
 
 import pytest
@@ -22,6 +23,16 @@ from infrastructure.db.repositories import (
     get_global_mute_pin,
     get_pending_global_mute_pins,
     delete_global_mute_pin,
+    create_global_mute_unpin_operation,
+    get_global_mute_unpin_operation,
+    get_pending_global_mute_unpin_operations,
+    get_pending_global_mute_unpin_operations_for_user,
+    update_global_mute_unpin_next_attempt,
+    claim_global_mute_unpin_operation,
+    recover_expired_global_mute_unpin_operations,
+    return_global_mute_unpin_operation_to_pending,
+    complete_global_mute_unpin_operation,
+    get_current_global_mute_pin,
     add_dm_user,
     get_dm_user_ids,
     get_convene_cooldown,
@@ -47,6 +58,135 @@ async def test_ensure_group_is_idempotent(clean_db):
         "SELECT group_id FROM groups WHERE group_id = $1", 12345
     )
     assert [row["group_id"] for row in rows] == [12345]
+
+
+async def test_unpin_operations_coexist_for_one_user_and_current_pointer_moves(clean_db):
+    pool = clean_db
+
+    await create_global_mute_unpin_operation(pool, "op-old", 42, 100, 1001, 1000, now=900)
+    await create_global_mute_unpin_operation(pool, "op-new", 42, 100, 1002, 2000, now=1900)
+
+    operations = await get_pending_global_mute_unpin_operations_for_user(pool, 42)
+    current = await get_current_global_mute_pin(pool, 42)
+
+    assert {row["operation_id"] for row in operations} == {"op-old", "op-new"}
+    assert current["operation_id"] == "op-new"
+    assert current["message_id"] == 1002
+
+
+async def test_operation_creation_rolls_back_with_current_pointer(clean_db):
+    pool = clean_db
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE OR REPLACE FUNCTION fail_pin_insert() RETURNS trigger AS $$
+            BEGIN
+                RAISE EXCEPTION 'forced pin failure';
+            END;
+            $$ LANGUAGE plpgsql;
+            CREATE TRIGGER fail_pin_insert_trigger
+            BEFORE INSERT ON global_mute_pins
+            FOR EACH ROW EXECUTE FUNCTION fail_pin_insert();
+            """
+        )
+    try:
+        with pytest.raises(Exception, match="forced pin failure"):
+            await create_global_mute_unpin_operation(
+                pool, "rollback-op", 42, 100, 1003, 3000, now=2900
+            )
+        assert await get_global_mute_unpin_operation(pool, "rollback-op") is None
+        assert await get_current_global_mute_pin(pool, 42) is None
+    finally:
+        async with pool.acquire() as conn:
+            await conn.execute("DROP TRIGGER fail_pin_insert_trigger ON global_mute_pins")
+            await conn.execute("DROP FUNCTION fail_pin_insert()")
+
+
+async def test_claim_is_atomic_and_expired_processing_can_be_recovered(clean_db):
+    pool = clean_db
+    await create_global_mute_unpin_operation(pool, "claim-op", 42, 100, 1004, 4000, now=3900)
+
+    claimed = await asyncio.gather(
+        claim_global_mute_unpin_operation(pool, "claim-op", now=3900),
+        claim_global_mute_unpin_operation(pool, "claim-op", now=3900),
+    )
+    assert sum(item is not None for item in claimed) == 1
+
+    assert await recover_expired_global_mute_unpin_operations(pool, now=4100) == 0
+    assert await recover_expired_global_mute_unpin_operations(pool, now=4301) == 1
+    operation = await get_global_mute_unpin_operation(pool, "claim-op")
+    assert operation["status"] == "pending"
+    assert operation["processing_at"] is None
+
+
+async def test_non_expired_processing_operation_is_untouched(clean_db):
+    pool = clean_db
+    await create_global_mute_unpin_operation(pool, "lease-op", 42, 100, 1005, 5000, now=4900)
+    claimed = await claim_global_mute_unpin_operation(pool, "lease-op", now=4900)
+
+    assert await recover_expired_global_mute_unpin_operations(pool, now=5100) == 0
+    operation = await get_global_mute_unpin_operation(pool, "lease-op")
+    assert operation["status"] == "processing"
+    assert operation["processing_at"] == claimed["processing_at"]
+
+
+async def test_retry_state_requires_current_claim_and_updates_next_attempt(clean_db):
+    pool = clean_db
+    await create_global_mute_unpin_operation(pool, "retry-op", 42, 100, 1006, 6000, now=5900)
+    claimed = await claim_global_mute_unpin_operation(pool, "retry-op", now=5900)
+
+    assert await return_global_mute_unpin_operation_to_pending(
+        pool, "retry-op", claimed["processing_at"], 5950
+    ) is True
+    assert await update_global_mute_unpin_next_attempt(pool, "retry-op", 5960) is True
+    operation = await get_global_mute_unpin_operation(pool, "retry-op")
+    assert operation["status"] == "pending"
+    assert operation["next_attempt_at"] == 5960
+
+
+async def test_old_operation_cannot_delete_new_current_pointer(clean_db):
+    pool = clean_db
+    await create_global_mute_unpin_operation(pool, "old-op", 42, 100, 1007, 7000, now=6900)
+    await create_global_mute_unpin_operation(pool, "new-op", 42, 100, 1008, 8000, now=7900)
+    claimed = await claim_global_mute_unpin_operation(pool, "old-op", now=6900)
+
+    assert await complete_global_mute_unpin_operation(
+        pool, "old-op", claimed["processing_at"]
+    ) is True
+    current = await get_current_global_mute_pin(pool, 42)
+    assert current["operation_id"] == "new-op"
+    assert current["message_id"] == 1008
+
+
+async def test_completion_and_pointer_deletion_are_atomic(clean_db):
+    pool = clean_db
+    await create_global_mute_unpin_operation(pool, "complete-op", 42, 100, 1009, 9000, now=8900)
+    claimed = await claim_global_mute_unpin_operation(pool, "complete-op", now=8900)
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE OR REPLACE FUNCTION fail_pin_delete() RETURNS trigger AS $$
+            BEGIN
+                RAISE EXCEPTION 'forced delete failure';
+            END;
+            $$ LANGUAGE plpgsql;
+            CREATE TRIGGER fail_pin_delete_trigger
+            BEFORE DELETE ON global_mute_pins
+            FOR EACH ROW EXECUTE FUNCTION fail_pin_delete();
+            """
+        )
+    try:
+        with pytest.raises(Exception, match="forced delete failure"):
+            await complete_global_mute_unpin_operation(
+                pool, "complete-op", claimed["processing_at"]
+            )
+        operation = await get_global_mute_unpin_operation(pool, "complete-op")
+        assert operation["status"] == "processing"
+        assert await get_current_global_mute_pin(pool, 42) is not None
+    finally:
+        async with pool.acquire() as conn:
+            await conn.execute("DROP TRIGGER fail_pin_delete_trigger ON global_mute_pins")
+            await conn.execute("DROP FUNCTION fail_pin_delete()")
 
 
 async def test_add_or_update_user_create_and_conflict(clean_db):

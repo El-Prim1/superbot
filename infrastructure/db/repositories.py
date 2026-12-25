@@ -4,6 +4,9 @@ from uuid import uuid4
 import asyncpg
 
 
+GLOBAL_MUTE_UNPIN_LEASE_SECONDS = 300
+
+
 async def add_or_update_user(
     pool: asyncpg.Pool,
     chat_id: int,
@@ -258,22 +261,51 @@ async def set_global_mute_pin(
     chat_id: int,
     message_id: int,
     muted_until: int,
+    operation_id: str | None = None,
 ) -> None:
+    effective_operation_id = operation_id or f"legacy:{user_id}"
+    now = int(time.time())
     async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO global_mute_pins (user_id, chat_id, message_id, muted_until)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (user_id) DO UPDATE SET
-                chat_id = EXCLUDED.chat_id,
-                message_id = EXCLUDED.message_id,
-                muted_until = EXCLUDED.muted_until
-            """,
-            user_id,
-            chat_id,
-            message_id,
-            muted_until,
-        )
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO global_mute_unpin_operations (
+                    operation_id, user_id, chat_id, message_id,
+                    muted_until, next_attempt_at, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $5, $6)
+                ON CONFLICT (operation_id) DO UPDATE SET
+                    user_id = EXCLUDED.user_id,
+                    chat_id = EXCLUDED.chat_id,
+                    message_id = EXCLUDED.message_id,
+                    muted_until = EXCLUDED.muted_until,
+                    next_attempt_at = EXCLUDED.next_attempt_at,
+                    status = 'pending',
+                    processing_at = NULL
+                """,
+                effective_operation_id,
+                user_id,
+                chat_id,
+                message_id,
+                muted_until,
+                now,
+            )
+            await conn.execute(
+                """
+                INSERT INTO global_mute_pins (
+                    user_id, chat_id, message_id, muted_until, operation_id
+                ) VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    chat_id = EXCLUDED.chat_id,
+                    message_id = EXCLUDED.message_id,
+                    muted_until = EXCLUDED.muted_until,
+                    operation_id = EXCLUDED.operation_id
+                """,
+                user_id,
+                chat_id,
+                message_id,
+                muted_until,
+                effective_operation_id,
+            )
 
 
 async def get_global_mute_pin(
@@ -305,6 +337,22 @@ async def get_pending_global_mute_pins(
     return [dict(r) for r in rows]
 
 
+async def get_current_global_mute_pin(
+    pool: asyncpg.Pool,
+    user_id: int,
+) -> dict | None:
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT user_id, chat_id, message_id, muted_until, operation_id
+            FROM global_mute_pins
+            WHERE user_id = $1
+            """,
+            user_id,
+        )
+    return dict(row) if row is not None else None
+
+
 async def delete_global_mute_pin(
     pool: asyncpg.Pool,
     user_id: int,
@@ -314,6 +362,236 @@ async def delete_global_mute_pin(
             "DELETE FROM global_mute_pins WHERE user_id = $1",
             user_id,
         )
+
+
+async def create_global_mute_unpin_operation(
+    pool: asyncpg.Pool,
+    operation_id: str,
+    user_id: int,
+    chat_id: int,
+    message_id: int,
+    muted_until: int,
+    *,
+    now: int | None = None,
+) -> None:
+    created_at = int(time.time()) if now is None else now
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO global_mute_unpin_operations (
+                    operation_id, user_id, chat_id, message_id,
+                    muted_until, next_attempt_at, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $5, $6)
+                """,
+                operation_id,
+                user_id,
+                chat_id,
+                message_id,
+                muted_until,
+                created_at,
+            )
+            await conn.execute(
+                """
+                INSERT INTO global_mute_pins (
+                    user_id, chat_id, message_id, muted_until, operation_id
+                ) VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    chat_id = EXCLUDED.chat_id,
+                    message_id = EXCLUDED.message_id,
+                    muted_until = EXCLUDED.muted_until,
+                    operation_id = EXCLUDED.operation_id
+                """,
+                user_id,
+                chat_id,
+                message_id,
+                muted_until,
+                operation_id,
+            )
+
+
+async def get_global_mute_unpin_operation(
+    pool: asyncpg.Pool,
+    operation_id: str,
+) -> dict | None:
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT operation_id, user_id, chat_id, message_id, muted_until,
+                   next_attempt_at, created_at, status, processing_at
+            FROM global_mute_unpin_operations
+            WHERE operation_id = $1
+            """,
+            operation_id,
+        )
+    return dict(row) if row is not None else None
+
+
+async def get_pending_global_mute_unpin_operations(
+    pool: asyncpg.Pool,
+) -> list[dict]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT operation_id, user_id, chat_id, message_id, muted_until,
+                   next_attempt_at, created_at, status, processing_at
+            FROM global_mute_unpin_operations
+            WHERE status = 'pending'
+            ORDER BY next_attempt_at, operation_id
+            """
+        )
+    return [dict(row) for row in rows]
+
+
+async def get_pending_global_mute_unpin_operations_for_user(
+    pool: asyncpg.Pool,
+    user_id: int,
+) -> list[dict]:
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT operation_id, user_id, chat_id, message_id, muted_until,
+                   next_attempt_at, created_at, status, processing_at
+            FROM global_mute_unpin_operations
+            WHERE user_id = $1 AND status = 'pending'
+            ORDER BY next_attempt_at, operation_id
+            """,
+            user_id,
+        )
+    return [dict(row) for row in rows]
+
+
+async def update_global_mute_unpin_next_attempt(
+    pool: asyncpg.Pool,
+    operation_id: str,
+    next_attempt_at: int,
+) -> bool:
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE global_mute_unpin_operations
+            SET next_attempt_at = $2
+            WHERE operation_id = $1 AND status = 'pending'
+            """,
+            operation_id,
+            next_attempt_at,
+        )
+    return result == "UPDATE 1"
+
+
+async def claim_global_mute_unpin_operation(
+    pool: asyncpg.Pool,
+    operation_id: str,
+    *,
+    now: int | None = None,
+    lease_seconds: int = GLOBAL_MUTE_UNPIN_LEASE_SECONDS,
+) -> dict | None:
+    current_time = int(time.time()) if now is None else now
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE global_mute_unpin_operations
+            SET status = 'processing', processing_at = $2
+            WHERE operation_id = $1
+              AND (
+                    (status = 'pending' AND next_attempt_at <= $2)
+                    OR (
+                        status = 'processing'
+                        AND processing_at <= $2 - $3
+                    )
+                  )
+            RETURNING operation_id, user_id, chat_id, message_id, muted_until,
+                      next_attempt_at, created_at, status, processing_at
+            """,
+            operation_id,
+            current_time,
+            lease_seconds,
+        )
+    return dict(row) if row is not None else None
+
+
+async def recover_expired_global_mute_unpin_operations(
+    pool: asyncpg.Pool,
+    *,
+    now: int | None = None,
+    lease_seconds: int = GLOBAL_MUTE_UNPIN_LEASE_SECONDS,
+) -> int:
+    current_time = int(time.time()) if now is None else now
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE global_mute_unpin_operations
+            SET status = 'pending', processing_at = NULL,
+                next_attempt_at = LEAST(next_attempt_at, $1)
+            WHERE status = 'processing'
+              AND processing_at <= $1 - $2
+            """,
+            current_time,
+            lease_seconds,
+        )
+    return int(result.split()[-1])
+
+
+async def return_global_mute_unpin_operation_to_pending(
+    pool: asyncpg.Pool,
+    operation_id: str,
+    processing_at: int,
+    next_attempt_at: int,
+) -> bool:
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE global_mute_unpin_operations
+            SET status = 'pending', processing_at = NULL,
+                next_attempt_at = $3
+            WHERE operation_id = $1
+              AND status = 'processing'
+              AND processing_at = $2
+            """,
+            operation_id,
+            processing_at,
+            next_attempt_at,
+        )
+    return result == "UPDATE 1"
+
+
+async def complete_global_mute_unpin_operation(
+    pool: asyncpg.Pool,
+    operation_id: str,
+    processing_at: int,
+) -> bool:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            operation = await conn.fetchrow(
+                """
+                SELECT user_id
+                FROM global_mute_unpin_operations
+                WHERE operation_id = $1
+                  AND status = 'processing'
+                  AND processing_at = $2
+                FOR UPDATE
+                """,
+                operation_id,
+                processing_at,
+            )
+            if operation is None:
+                return False
+            await conn.execute(
+                """
+                DELETE FROM global_mute_unpin_operations
+                WHERE operation_id = $1
+                """,
+                operation_id,
+            )
+            await conn.execute(
+                """
+                DELETE FROM global_mute_pins
+                WHERE user_id = $1 AND operation_id = $2
+                """,
+                operation["user_id"],
+                operation_id,
+            )
+    return True
 
 
 async def add_dm_user(
