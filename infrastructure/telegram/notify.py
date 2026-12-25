@@ -1,5 +1,6 @@
 from aiogram import Bot
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from infrastructure.telegram.keyboards import convene_dm_keyboard
 
 
 class TelegramNotifyAdapter:
@@ -13,26 +14,3 @@ class TelegramNotifyAdapter:
             reply_markup=convene_dm_keyboard(chat_id),
             disable_web_page_preview=True,
         )
-
-
-def convene_dm_keyboard(chat_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="🔕 Только в личных сообщениях",
-                    callback_data=f"mode:dm_only:{chat_id}",
-                ),
-                InlineKeyboardButton(
-                    text="💬 Только в чате",
-                    callback_data=f"mode:chat_only:{chat_id}",
-                ),
-            ],
-            [
-                InlineKeyboardButton(
-                    text="😴 Не звать 1 час",
-                    callback_data=f"mute:1h:{chat_id}",
-                ),
-            ],
-        ]
-    )
