@@ -128,42 +128,30 @@ Progress is verified against source files, migrations, Git history and available
 - Local verification: unit tests `108 passed`; `python -m compileall -q .` passed; `git diff --check` passed. Local PostgreSQL integration collection could not run because `SUPABASE_TEST_DSN` was unavailable.
 - GitHub Actions run [51805169095](https://github.com/El-Prim1/superbot/actions/runs/51805169095) passed: unit `108 passed`, PostgreSQL integration `119 passed`; no required job was skipped.
 
+### Stage 2.8.3 — Group Lifecycle (30-Day Retention)
+
+- Migration `005_group_retention.sql` adds nullable `groups.departed_at` and a partial index for retention cleanup.
+- Bot departure is recorded only for active-to-absent `my_chat_member` transitions. Returning from `left`/`kicked` clears the retention state or recreates a purged group; repeated departure events do not extend the original deadline.
+- The existing scheduler runs cleanup at startup and hourly. Cleanup locks and rechecks each expired group, then atomically deletes `users`, `global_mute_chat_exceptions`, `convene_cooldown`, `convene_state` and `groups`.
+- `global_mutes`, `dm_users`, `global_mute_pins` and all `global_mute_unpin_operations` are preserved. User and mute-exception writes serialize on the group row to avoid creating group-scoped orphan records during cleanup.
+- PostgreSQL integration tests cover retention, cleanup scope, active-group safety, both concurrent return/cleanup lock orders and preservation of global/unpin data.
+- Commits: `e08db9eb38ea3356131655a3d07179333b1acd15` (implementation), `a756199073493bc789cc89f9d608cc215024e52b` (integration lock-test detection fix).
+- Local verification: unit tests `112 passed`; `python -m compileall -q .` and `git diff --check` passed. Local PostgreSQL integration tests were unavailable because `SUPABASE_TEST_DSN` was unset.
+- GitHub Actions run [51917282065](https://github.com/El-Prim1/superbot/actions/runs/51917282065) passed: unit `112 passed`, PostgreSQL integration `124 passed`; no required job was skipped.
+
 ## 4. Current state and exact next task
 
-### Repository state at handoff creation
+### Repository state after Step 2.8.3 implementation
 
 - Branch: `main`.
-- HEAD: `2e1d4aa2e990a24567a6ed597b9c211191b91d4d` (`Integrate ZovBot handlers and scheduler lifecycle`).
+- Latest implementation commit: `a756199073493bc789cc89f9d608cc215024e52b` (`Fix group retention concurrency test lock detection`).
 - Tracking: local `main` is aligned with `master/main`; remote named `master` points to `https://github.com/El-Prim1/superbot.git`.
-- Working tree was clean immediately before creating this document. This handoff file itself is the only intended new uncommitted change.
-- Current Step 2.8.2 status: implemented, committed, pushed, and both mandatory Actions jobs passed.
+- Working tree was clean after pushing Step 2.8.3 implementation; this handoff update is a separate documentation-only change.
+- Step 2.8.3 status: implemented, committed, pushed, and both mandatory Actions jobs passed.
 
-### Next task: Stage 2.8.3 — Group Lifecycle (30-Day Retention)
+### Next task: Await explicit approval before Stage 2.8.4
 
-Do not implement it as part of this handoff task. The approved Stage 2.8 source document was available and specifies:
-
-- When the bot leaves a group, retain group data for 30 days; do not delete immediately.
-- If the bot returns within that period, restore normal operation using the existing data and cancel pending deletion.
-- If it does not return, delete retained data after the 30-day period.
-- Distinguish bot departure from an ordinary member leaving.
-- Persist departure time or an equivalent retention deadline.
-- Repeated departure events must be idempotent and must not extend retention unless the approved semantics require it; the source plan says no extension by default.
-- Cleanup must be asynchronous, restart-recoverable, atomic for dependent records, and must not delete active groups.
-- Concurrent bot return and cleanup must not cause data loss.
-- Add PostgreSQL integration tests for preservation, return-before-expiry, expiry cleanup, idempotency, ordinary member departure, restart recovery, dependent records, active-group safety and concurrent return/cleanup.
-- Reuse current database/repository/scheduler architecture where appropriate. Do not change unrelated user behavior or begin Mafia Assistant work.
-
-Verified current gaps relevant to this step:
-
-- `groups` currently has only `group_id` and `created_at` (`001_initial.sql`); no departure timestamp/retention deadline exists.
-- `handle_bot_membership_changed()` ensures a group when the bot is present, but on `left`/`kicked` only logs and retains data. No retention cleanup job exists.
-- `handle_left_chat_member()` handles ordinary users separately and removes only that user.
-- `remove_chat()` deletes users, Convene cooldown/state and global-mute chat exceptions in a transaction. Review its dependent-record coverage before using it for retention cleanup; unpin operations also exist and must not be silently discarded.
-- `002_convene_state.sql` has foreign keys from Convene state/cooldown to `groups`; other group records have no declared FK in `001_initial.sql`.
-
-The behavior is approved in the Stage 2.8 plan, but the implementation has not started. Follow the original Stage 2.8 mandatory workflow: inspect only the relevant lifecycle/schema, present a concise implementation plan, and obtain the user’s approval for Step 2.8.3 before changing code. No Step 2.8.3 implementation result or test result exists yet.
-
-**Step 2.8.4 must not start until Step 2.8.3 is completed and the user explicitly approves it.** Do not begin Mafia Assistant migration.
+Step 2.8.3 is complete and verified. Do not begin Step 2.8.4 or Mafia Assistant migration until the user explicitly approves the next step.
 
 ## 5. Development workflow and Git/CI
 
@@ -184,15 +172,12 @@ The behavior is approved in the Stage 2.8 plan, but the implementation has not s
 1. Read this file and `AGENT_RULES.md`.
 2. Verify branch, HEAD, working tree and current CI/source state; the values above describe the handoff creation point and may have changed.
 3. Read the current group membership handlers, group-related migrations/repositories, scheduler ports/lifecycle and relevant PostgreSQL integration fixtures.
-4. Continue from **Step 2.8.3 — Group Lifecycle (30-Day Retention)** only. Do not repeat completed work or run a general architecture audit.
-5. First prepare a concise, focused implementation plan for Step 2.8.3 and wait for the user's approval. Do not modify application code before that approval.
-6. Preserve the exact approved retention semantics. Do not invent a retention extension rule or discard pending global-mute unpin operations.
-7. Once implementation is approved, complete only Step 2.8.3, commit and push its in-scope changes, and verify mandatory CI.
-8. Do not start Step 2.8.4 before Step 2.8.3 is completed and the user explicitly approves it. Do not start Mafia Assistant migration.
-9. If the real schema or concurrency model cannot safely support the approved behavior, explain the specific blocker before changing approved requirements.
+4. Step 2.8.3 — Group Lifecycle (30-Day Retention) is implemented and CI-verified; do not repeat it or run a general audit.
+5. Wait for the user's explicit approval before beginning Step 2.8.4. Do not start Mafia Assistant migration.
+6. Preserve the architecture and constraints documented above; do not reopen completed decisions without concrete evidence of a defect.
 
 ## Information not verified
 
 - Render deployment files/settings were not present in the repository file inventory; Render is the approved target from the Stage 2.8 specification, but deployment compatibility has not been checked or deployed.
 - The original ZovBot and Mafia Assistant source repositories are not present in this repository tree; this document records migrated behavior and approved requirements available in the project and handoff inputs.
-- Local PostgreSQL integration tests were unavailable at handoff creation because `SUPABASE_TEST_DSN` was unset; CI run `51805169095` is the verified PostgreSQL result.
+- Local PostgreSQL integration tests remain unavailable because `SUPABASE_TEST_DSN` is unset; the latest verified PostgreSQL result is CI run `51917282065`.
