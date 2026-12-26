@@ -176,7 +176,7 @@ async def test_cleanup_does_not_delete_active_group(clean_db):
     ) == 1
 
 
-async def _wait_for_lock_wait(pool, *, query_like=None, query_contains=None):
+async def _wait_for_lock_wait(pool, *, query_contains):
     for _ in range(300):
         async with pool.acquire() as conn:
             waiting = await conn.fetchval(
@@ -186,11 +186,9 @@ async def _wait_for_lock_wait(pool, *, query_like=None, query_contains=None):
                     FROM pg_stat_activity
                     WHERE pid <> pg_backend_pid()
                       AND wait_event_type = 'Lock'
-                      AND ($1::TEXT IS NULL OR query LIKE $1)
-                      AND ($2::TEXT IS NULL OR position($2 in query) > 0)
+                  AND position($1 in query) > 0
                 )
                 """,
-                query_like,
                 query_contains,
             )
         if waiting:
@@ -254,7 +252,7 @@ async def test_concurrent_return_commits_before_cleanup_and_protects_group(clean
     try:
         await gate_conn.execute("SELECT pg_advisory_lock($1)", lock_key)
         restore_task = asyncio.create_task(restore_group(pool, chat_id, now=now))
-        await _wait_for_lock_wait(pool, query_like="INSERT INTO groups%")
+        await _wait_for_lock_wait(pool, query_contains="INSERT INTO groups")
         cleanup_task = asyncio.create_task(cleanup_expired_groups(pool, now=now))
         await _wait_for_lock_wait(pool, query_contains="FOR UPDATE")
         await gate_conn.execute("SELECT pg_advisory_unlock($1)", lock_key)
@@ -299,9 +297,9 @@ async def test_concurrent_cleanup_deletes_first_then_return_recreates_group(clea
     try:
         await gate_conn.execute("SELECT pg_advisory_lock($1)", lock_key)
         cleanup_task = asyncio.create_task(cleanup_expired_groups(pool, now=now))
-        await _wait_for_lock_wait(pool, query_like="DELETE FROM groups%")
+        await _wait_for_lock_wait(pool, query_contains="DELETE FROM groups")
         restore_task = asyncio.create_task(restore_group(pool, chat_id, now=now))
-        await _wait_for_lock_wait(pool, query_like="INSERT INTO groups%")
+        await _wait_for_lock_wait(pool, query_contains="INSERT INTO groups")
         await gate_conn.execute("SELECT pg_advisory_unlock($1)", lock_key)
 
         assert await cleanup_task == 1
