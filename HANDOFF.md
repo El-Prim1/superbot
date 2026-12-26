@@ -20,7 +20,7 @@ The project’s intended feature areas are:
 - **Notify**: allowlist-checked direct messages.
 - **Mute**: per-chat/global mute rules and global-mute exceptions.
 - **User Settings**: private menus, per-chat modes, mute actions and pinned global-mute confirmations.
-- **Group lifecycle**: group membership tracking and the not-yet-implemented 30-day retention step.
+- **Group lifecycle**: group membership tracking and 30-day retention.
 - **Mafia Assistant**: future game features; not migrated yet.
 
 ## 2. Architecture and mandatory constraints
@@ -54,7 +54,7 @@ The project’s intended feature areas are:
 - Migration files are in `infrastructure/db/migrations/`, sorted by filename and applied by `infrastructure/db/migrate.py`.
 - `schema_migrations` records applied versions. The runner serializes migration transactions with a PostgreSQL advisory transaction lock.
 - Multi-statement repository operations use `async with pool.acquire()` and `async with conn.transaction()`; never issue manual transaction statements.
-- Existing migrations are `001_initial.sql`, `002_convene_state.sql`, `003_global_mute_unpin_operations.sql`, and `004_global_mute_unpin_retry_state.sql`.
+- Existing migrations are `001_initial.sql` through `005_group_retention.sql`.
 - Do not rewrite already-applied migrations. Add a new migration only when the approved step needs a schema change; preserve existing data and fail visibly on unsafe orphan/conflict conditions.
 
 ### Approved behavior and constraints
@@ -132,26 +132,34 @@ Progress is verified against source files, migrations, Git history and available
 
 - Migration `005_group_retention.sql` adds nullable `groups.departed_at` and a partial index for retention cleanup.
 - Bot departure is recorded only for active-to-absent `my_chat_member` transitions. Returning from `left`/`kicked` clears the retention state or recreates a purged group; repeated departure events do not extend the original deadline.
-- The existing scheduler runs cleanup at startup and hourly. Cleanup locks and rechecks each expired group, then atomically deletes `users`, `global_mute_chat_exceptions`, `convene_cooldown`, `convene_state` and `groups`.
+- The existing scheduler runs cleanup at startup and daily. Cleanup locks and rechecks each expired group, then atomically deletes `users`, `global_mute_chat_exceptions`, `convene_cooldown`, `convene_state` and `groups`.
 - `global_mutes`, `dm_users`, `global_mute_pins` and all `global_mute_unpin_operations` are preserved. User and mute-exception writes serialize on the group row to avoid creating group-scoped orphan records during cleanup.
 - PostgreSQL integration tests cover retention, cleanup scope, active-group safety, both concurrent return/cleanup lock orders and preservation of global/unpin data.
 - Commits: `e08db9eb38ea3356131655a3d07179333b1acd15` (implementation), `a756199073493bc789cc89f9d608cc215024e52b` (integration lock-test detection fix).
 - Local verification: unit tests `112 passed`; `python -m compileall -q .` and `git diff --check` passed. Local PostgreSQL integration tests were unavailable because `SUPABASE_TEST_DSN` was unset.
 - GitHub Actions run [51917282065](https://github.com/El-Prim1/superbot/actions/runs/51917282065) passed: unit `112 passed`, PostgreSQL integration `124 passed`; no required job was skipped.
 
+### Stage 2.8.4 — Final Integration Testing
+
+- Reviewed the ZovBot application startup/shutdown wiring, migration runner, routers, Convene/Notify/Mute flows, global-mute pin lifecycle, weekly and unpin scheduler recovery, and 30-day group retention against the Stage 2.8 specification and current tests.
+- Corrected the retention cleanup cadence from hourly to daily, as required by specification sections 9.4 and 10. Startup cleanup remains in place for restart recovery.
+- Local verification: unit tests `112 passed`; `python -m compileall -q .` and `git diff --check` passed. Local PostgreSQL integration tests were unavailable because `SUPABASE_TEST_DSN` was unset.
+- GitHub Actions run [51918383072](https://github.com/El-Prim1/superbot/actions/runs/51918383072) passed: unit `112 passed`, PostgreSQL integration `124 passed`; no required job was skipped.
+- Commit: `e07ae27603fd05b202c1ab145c42dc4b6d5bcf69`. Live Telegram API and production deployment were not exercised.
+
 ## 4. Current state and exact next task
 
-### Repository state after Step 2.8.3 implementation
+### Repository state after Step 2.8.4
 
 - Branch: `main`.
-- Latest implementation commit: `a756199073493bc789cc89f9d608cc215024e52b` (`Fix group retention concurrency test lock detection`).
+- Latest implementation commit: `e07ae27603fd05b202c1ab145c42dc4b6d5bcf69` (`Run group retention cleanup daily`).
 - Tracking: local `main` is aligned with `master/main`; remote named `master` points to `https://github.com/El-Prim1/superbot.git`.
-- Working tree was clean after pushing Step 2.8.3 implementation; this handoff update is a separate documentation-only change.
-- Step 2.8.3 status: implemented, committed, pushed, and both mandatory Actions jobs passed.
+- Working tree was clean after pushing Step 2.8.4 implementation; this handoff update is a separate documentation-only change.
+- Step 2.8.4 status: complete; unit and PostgreSQL integration Actions jobs passed.
 
-### Next task: Await explicit approval before Stage 2.8.4
+### Next task: Await explicit approval before the next stage
 
-Step 2.8.3 is complete and verified. Do not begin Step 2.8.4 or Mafia Assistant migration until the user explicitly approves the next step.
+Step 2.8.4 is complete and verified. Do not begin another stage or Mafia Assistant migration until the user explicitly approves it.
 
 ## 5. Development workflow and Git/CI
 
@@ -172,8 +180,8 @@ Step 2.8.3 is complete and verified. Do not begin Step 2.8.4 or Mafia Assistant 
 1. Read this file and `AGENT_RULES.md`.
 2. Verify branch, HEAD, working tree and current CI/source state; the values above describe the handoff creation point and may have changed.
 3. Read the current group membership handlers, group-related migrations/repositories, scheduler ports/lifecycle and relevant PostgreSQL integration fixtures.
-4. Step 2.8.3 — Group Lifecycle (30-Day Retention) is implemented and CI-verified; do not repeat it or run a general audit.
-5. Wait for the user's explicit approval before beginning Step 2.8.4. Do not start Mafia Assistant migration.
+4. Step 2.8.4 — Final Integration Testing is complete and CI-verified; do not repeat it or run a general audit.
+5. Wait for the user's explicit approval before beginning another stage. Do not start Mafia Assistant migration.
 6. Preserve the architecture and constraints documented above; do not reopen completed decisions without concrete evidence of a defect.
 
 ## Information not verified
