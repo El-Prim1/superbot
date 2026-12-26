@@ -7,6 +7,8 @@ import asyncpg
 GLOBAL_MUTE_UNPIN_LEASE_SECONDS = 300
 GLOBAL_MUTE_UNPIN_MAX_ATTEMPTS = 5
 GLOBAL_MUTE_UNPIN_ERROR_MAX_LENGTH = 1000
+GROUP_RETENTION_SECONDS = 30 * 24 * 60 * 60
+GROUP_CLEANUP_BATCH_SIZE = 100
 
 
 async def add_or_update_user(
@@ -17,22 +19,55 @@ async def add_or_update_user(
     first_name: str,
 ) -> None:
     async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO users (
-                chat_id, user_id, username, first_name, last_seen, mode, muted_until
-            ) VALUES ($1, $2, $3, $4, $5, 'both', 0)
-            ON CONFLICT (chat_id, user_id) DO UPDATE SET
-                username = EXCLUDED.username,
-                first_name = EXCLUDED.first_name,
-                last_seen = EXCLUDED.last_seen
-            """,
-            chat_id,
-            user_id,
-            username or None,
-            first_name,
-            int(time.time()),
-        )
+        async with conn.transaction():
+            now = int(time.time())
+            await conn.execute(
+                """
+                INSERT INTO groups (group_id, created_at)
+                VALUES ($1, $2)
+                ON CONFLICT (group_id) DO NOTHING
+                """,
+                chat_id,
+                now,
+            )
+            group = await conn.fetchrow(
+                "SELECT group_id FROM groups WHERE group_id = $1 FOR UPDATE",
+                chat_id,
+            )
+            if group is None:
+                await conn.execute(
+                    """
+                    INSERT INTO groups (group_id, created_at)
+                    VALUES ($1, $2)
+                    ON CONFLICT (group_id) DO NOTHING
+                    """,
+                    chat_id,
+                    now,
+                )
+                group = await conn.fetchrow(
+                    "SELECT group_id FROM groups WHERE group_id = $1 FOR UPDATE",
+                    chat_id,
+                )
+            if group is None:
+                raise RuntimeError(
+                    f"Could not lock group {chat_id} while recording its user"
+                )
+            await conn.execute(
+                """
+                INSERT INTO users (
+                    chat_id, user_id, username, first_name, last_seen, mode, muted_until
+                ) VALUES ($1, $2, $3, $4, $5, 'both', 0)
+                ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                    username = EXCLUDED.username,
+                    first_name = EXCLUDED.first_name,
+                    last_seen = EXCLUDED.last_seen
+                """,
+                chat_id,
+                user_id,
+                username or None,
+                first_name,
+                now,
+            )
 
 
 async def ensure_group(pool: asyncpg.Pool, chat_id: int) -> None:
@@ -46,6 +81,110 @@ async def ensure_group(pool: asyncpg.Pool, chat_id: int) -> None:
             chat_id,
             int(time.time()),
         )
+
+
+async def mark_group_departed(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    *,
+    now: int | None = None,
+) -> bool:
+    departed_at = int(time.time()) if now is None else now
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """
+            UPDATE groups
+            SET departed_at = COALESCE(departed_at, $2)
+            WHERE group_id = $1
+            """,
+            chat_id,
+            departed_at,
+        )
+    return result == "UPDATE 1"
+
+
+async def restore_group(
+    pool: asyncpg.Pool,
+    chat_id: int,
+    *,
+    now: int | None = None,
+) -> None:
+    restored_at = int(time.time()) if now is None else now
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO groups (group_id, created_at, departed_at)
+            VALUES ($1, $2, NULL)
+            ON CONFLICT (group_id) DO UPDATE SET departed_at = NULL
+            """,
+            chat_id,
+            restored_at,
+        )
+
+
+async def cleanup_expired_groups(
+    pool: asyncpg.Pool,
+    *,
+    now: int | None = None,
+) -> int:
+    current_time = int(time.time()) if now is None else now
+    retention_deadline = current_time - GROUP_RETENTION_SECONDS
+    async with pool.acquire() as conn:
+        candidates = await conn.fetch(
+            """
+            SELECT group_id
+            FROM groups
+            WHERE departed_at IS NOT NULL AND departed_at <= $1
+            ORDER BY departed_at, group_id
+            LIMIT $2
+            """,
+            retention_deadline,
+            GROUP_CLEANUP_BATCH_SIZE,
+        )
+
+    deleted = 0
+    for candidate in candidates:
+        chat_id = candidate["group_id"]
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                group = await conn.fetchrow(
+                    """
+                    SELECT group_id
+                    FROM groups
+                    WHERE group_id = $1
+                      AND departed_at IS NOT NULL
+                      AND departed_at <= $2
+                    FOR UPDATE
+                    """,
+                    chat_id,
+                    retention_deadline,
+                )
+                if group is None:
+                    continue
+
+                await conn.execute("DELETE FROM users WHERE chat_id = $1", chat_id)
+                await conn.execute(
+                    "DELETE FROM convene_cooldown WHERE chat_id = $1", chat_id
+                )
+                await conn.execute(
+                    "DELETE FROM convene_state WHERE chat_id = $1", chat_id
+                )
+                await conn.execute(
+                    "DELETE FROM global_mute_chat_exceptions WHERE chat_id = $1",
+                    chat_id,
+                )
+                result = await conn.execute(
+                    """
+                    DELETE FROM groups
+                    WHERE group_id = $1
+                      AND departed_at IS NOT NULL
+                      AND departed_at <= $2
+                    """,
+                    chat_id,
+                    retention_deadline,
+                )
+                deleted += int(result.endswith("1"))
+    return deleted
 
 
 async def remove_user(
@@ -212,15 +351,24 @@ async def clear_global_mute_for_chat(
     chat_id: int,
 ) -> None:
     async with pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO global_mute_chat_exceptions (user_id, chat_id)
-            VALUES ($1, $2)
-            ON CONFLICT (user_id, chat_id) DO NOTHING
-            """,
-            user_id,
-            chat_id,
-        )
+        async with conn.transaction():
+            group = await conn.fetchrow(
+                "SELECT group_id FROM groups WHERE group_id = $1 FOR UPDATE",
+                chat_id,
+            )
+            if group is None:
+                raise LookupError(
+                    f"Cannot add global mute exception for unknown group {chat_id}"
+                )
+            await conn.execute(
+                """
+                INSERT INTO global_mute_chat_exceptions (user_id, chat_id)
+                VALUES ($1, $2)
+                ON CONFLICT (user_id, chat_id) DO NOTHING
+                """,
+                user_id,
+                chat_id,
+            )
 
 
 async def remove_global_mute_for_chat(

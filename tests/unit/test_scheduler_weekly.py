@@ -12,9 +12,20 @@ from services.user.settings import MODE_NAMES
 class FakeRepository:
     user_ids: tuple[int, ...] = ()
     chats: dict[int, list[dict]] = field(default_factory=dict)
+    cleaned_at: list[int] = field(default_factory=list)
 
     async def get_dm_user_ids(self):
         return self.user_ids
+
+    async def cleanup_expired_groups(self, *, now):
+        self.cleaned_at.append(now)
+        return 0
+
+    async def recover_expired_global_mute_unpin_operations(self, *, now):
+        return 0
+
+    async def get_pending_global_mute_unpin_operations(self):
+        return ()
 
     async def get_pending_global_mute_pins(self):
         return ()
@@ -106,13 +117,32 @@ def test_weekly_job_registration_preserves_cadence_and_is_idempotent():
     service.register_zovbot_jobs()
     service.register_zovbot_jobs()
 
-    assert len(scheduler.jobs) == 1
+    assert len(scheduler.jobs) == 2
     _, trigger, options = scheduler.jobs[service.WEEKLY_JOB_ID]
     assert trigger == "cron"
     assert options["day_of_week"] == "tue"
     assert options["hour"] == 9
     assert options["minute"] == 30
     assert options["replace_existing"] is True
+    _, cleanup_trigger, cleanup_options = scheduler.jobs[
+        service.GROUP_CLEANUP_JOB_ID
+    ]
+    assert cleanup_trigger == "interval"
+    assert cleanup_options["hours"] == 1
+    assert cleanup_options["replace_existing"] is True
+
+
+@pytest.mark.asyncio
+async def test_scheduler_startup_runs_group_cleanup_for_restart_recovery():
+    service, repository, _, scheduler, _ = make_scheduler(
+        clock=lambda: 1234
+    )
+
+    await service.start()
+
+    assert repository.cleaned_at == [1234]
+    assert service.GROUP_CLEANUP_JOB_ID in scheduler.jobs
+    await service.stop()
 
 
 @pytest.mark.asyncio

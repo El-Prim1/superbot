@@ -218,10 +218,17 @@ async def handle_bot_membership_changed(
 ) -> None:
     if event.chat.type not in GROUP_CHAT_TYPES:
         return
-    status = event.new_chat_member.status
-    if status in {"member", "administrator", "restricted"}:
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+    active_statuses = {"member", "administrator", "restricted"}
+    absent_statuses = {"left", "kicked"}
+    if old_status in active_statuses and new_status in absent_statuses:
+        await membership.mark_group_departed(event.chat.id)
+    elif old_status in absent_statuses and new_status in active_statuses:
+        await membership.restore_group(event.chat.id)
+    elif new_status in active_statuses:
         await membership.ensure_group(event.chat.id)
-    elif status in {"left", "kicked"}:
+    elif new_status in absent_statuses:
         logger.info("Bot left group %s; retaining data for retention cleanup", event.chat.id)
 
 

@@ -57,6 +57,7 @@ class ZovBotScheduler:
     """Independent APScheduler registration and lifecycle for ZovBot jobs."""
 
     WEEKLY_JOB_ID = "zovbot:weekly_reminders"
+    GROUP_CLEANUP_JOB_ID = "zovbot:group_retention_cleanup"
     UNPIN_JOB_PREFIX = "zovbot:global_mute_unpin:"
     UNPIN_MAX_ATTEMPTS = 5
     RETRY_BASE_SECONDS = 5
@@ -103,6 +104,13 @@ class ZovBotScheduler:
             id=self.WEEKLY_JOB_ID,
             replace_existing=True,
         )
+        self._scheduler.add_job(
+            self._cleanup_expired_groups,
+            "interval",
+            hours=1,
+            id=self.GROUP_CLEANUP_JOB_ID,
+            replace_existing=True,
+        )
 
     async def start(self) -> None:
         if self._scheduler.running:
@@ -111,6 +119,7 @@ class ZovBotScheduler:
         self._scheduler.start()
         try:
             await self._restore_global_mute_pins()
+            await self._cleanup_expired_groups()
         except BaseException:
             self._scheduler.shutdown(wait=False)
             raise
@@ -121,6 +130,13 @@ class ZovBotScheduler:
             return
         self._scheduler.shutdown(wait=True)
         logger.info("ZovBot scheduler stopped")
+
+    async def _cleanup_expired_groups(self) -> None:
+        deleted = await self._repository.cleanup_expired_groups(
+            now=int(self._clock())
+        )
+        if deleted:
+            logger.info("Removed %s expired group(s)", deleted)
 
     def schedule_global_mute_unpin(
         self,

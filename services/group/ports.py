@@ -45,6 +45,10 @@ class ConveneMutePort(Protocol):
 class GroupMembershipPort(Protocol):
     async def ensure_group(self, chat_id: int) -> None: ...
 
+    async def mark_group_departed(self, chat_id: int, *, now: int | None = None) -> bool: ...
+
+    async def restore_group(self, chat_id: int, *, now: int | None = None) -> None: ...
+
     async def add_or_update_user(
         self,
         chat_id: int,

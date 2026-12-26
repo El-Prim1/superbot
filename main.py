@@ -43,6 +43,9 @@ def _repositories_for_pool(pool):
     names = (
         "add_or_update_user",
         "ensure_group",
+        "mark_group_departed",
+        "restore_group",
+        "cleanup_expired_groups",
         "remove_user",
         "get_user_count",
         "migrate_chat_id",

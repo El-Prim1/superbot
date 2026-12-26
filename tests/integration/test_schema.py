@@ -34,7 +34,11 @@ EXPECTED_TABLES = {
 }
 
 EXPECTED_COLUMNS = {
-    "groups": {"group_id": "bigint", "created_at": "bigint"},
+    "groups": {
+        "group_id": "bigint",
+        "created_at": "bigint",
+        "departed_at": "bigint",
+    },
     "users": {
         "chat_id": "bigint",
         "user_id": "bigint",
@@ -93,7 +97,10 @@ PRIMARY_KEYS = {
     "schema_migrations": ["version"],
 }
 
-EXPECTED_INDEXES = {"users": ["idx_users_chat_id"]}
+EXPECTED_INDEXES = {
+    "users": ["idx_users_chat_id"],
+    "groups": ["groups_departed_at_idx"],
+}
 
 
 @pytest.fixture

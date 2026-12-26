@@ -6,6 +6,10 @@ import pytest
 from infrastructure.db.repositories import (
     add_or_update_user,
     ensure_group,
+    mark_group_departed,
+    restore_group,
+    cleanup_expired_groups,
+    GROUP_RETENTION_SECONDS,
     remove_user,
     remove_chat,
     get_users_for_chat,
@@ -61,6 +65,264 @@ async def test_ensure_group_is_idempotent(clean_db):
         "SELECT group_id FROM groups WHERE group_id = $1", 12345
     )
     assert [row["group_id"] for row in rows] == [12345]
+
+
+async def test_group_retention_is_idempotent_and_return_restores_group(clean_db):
+    pool = clean_db
+    chat_id = 501
+
+    await ensure_group(pool, chat_id)
+    assert await mark_group_departed(pool, chat_id, now=100)
+    assert await mark_group_departed(pool, chat_id, now=200)
+
+    async with pool.acquire() as conn:
+        departed_at = await conn.fetchval(
+            "SELECT departed_at FROM groups WHERE group_id = $1", chat_id
+        )
+    assert departed_at == 100
+
+    await restore_group(pool, chat_id, now=300)
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT departed_at, created_at FROM groups WHERE group_id = $1",
+            chat_id,
+        )
+    assert row["departed_at"] is None
+    assert row["created_at"] != 300
+    assert await cleanup_expired_groups(
+        pool, now=100 + GROUP_RETENTION_SECONDS
+    ) == 0
+
+
+async def test_group_cleanup_removes_all_group_rows_but_preserves_global_and_unpin_data(
+    clean_db,
+):
+    pool = clean_db
+    chat_id = 502
+    user_id = 9002
+    now = 10_000_000
+
+    await ensure_group(pool, chat_id)
+    await add_or_update_user(pool, chat_id, user_id, "member", "Member")
+    await set_global_mute(pool, user_id, now + 1000)
+    await clear_global_mute_for_chat(pool, user_id, chat_id)
+    await add_dm_user(pool, user_id)
+    await set_global_mute_pin(
+        pool, user_id, chat_id, 7002, now + 1000, operation_id="retention-unpin"
+    )
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO convene_cooldown (chat_id, last_convene_at)
+            VALUES ($1, $2)
+            """,
+            chat_id,
+            now,
+        )
+        await conn.execute(
+            """
+            INSERT INTO convene_state (
+                chat_id, run_id, active, stopped, started_at, updated_at
+            ) VALUES ($1, 'retention-run', TRUE, FALSE, $2, $2)
+            """,
+            chat_id,
+            now,
+        )
+    await mark_group_departed(
+        pool, chat_id, now=now - GROUP_RETENTION_SECONDS
+    )
+
+    assert await cleanup_expired_groups(pool, now=now) == 1
+    async with pool.acquire() as conn:
+        assert await conn.fetchval(
+            "SELECT count(*) FROM groups WHERE group_id = $1", chat_id
+        ) == 0
+        for table in (
+            "users",
+            "global_mute_chat_exceptions",
+            "convene_cooldown",
+            "convene_state",
+        ):
+            assert await conn.fetchval(
+                f"SELECT count(*) FROM {table} WHERE chat_id = $1", chat_id
+            ) == 0
+        assert await conn.fetchval(
+            "SELECT muted_until FROM global_mutes WHERE user_id = $1", user_id
+        ) == now + 1000
+        assert await conn.fetchval(
+            "SELECT dm_enabled FROM dm_users WHERE user_id = $1", user_id
+        ) is True
+        assert await conn.fetchval(
+            "SELECT count(*) FROM global_mute_pins WHERE user_id = $1", user_id
+        ) == 1
+        assert await conn.fetchval(
+            """
+            SELECT count(*) FROM global_mute_unpin_operations
+            WHERE operation_id = 'retention-unpin' AND status = 'pending'
+            """
+        ) == 1
+
+
+async def test_cleanup_does_not_delete_active_group(clean_db):
+    pool = clean_db
+    chat_id = 503
+    await ensure_group(pool, chat_id)
+
+    assert await cleanup_expired_groups(
+        pool, now=GROUP_RETENTION_SECONDS * 2
+    ) == 0
+    assert await pool.fetchval(
+        "SELECT count(*) FROM groups WHERE group_id = $1", chat_id
+    ) == 1
+
+
+async def _wait_for_lock_wait(pool, *, query_like=None, query_contains=None):
+    for _ in range(300):
+        async with pool.acquire() as conn:
+            waiting = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_stat_activity
+                    WHERE pid <> pg_backend_pid()
+                      AND wait_event_type = 'Lock'
+                      AND ($1::TEXT IS NULL OR query LIKE $1)
+                      AND ($2::TEXT IS NULL OR position($2 in query) > 0)
+                )
+                """,
+                query_like,
+                query_contains,
+            )
+        if waiting:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("Expected PostgreSQL operation to wait on a lock")
+
+
+async def _install_group_lock_gate(pool, trigger_event, chat_id, lock_key):
+    async with pool.acquire() as conn:
+        await conn.execute(
+            f"""
+            CREATE FUNCTION group_retention_test_gate() RETURNS trigger AS $$
+            BEGIN
+                IF OLD.group_id = {chat_id} THEN
+                    PERFORM pg_advisory_xact_lock({lock_key});
+                END IF;
+                IF TG_OP = 'DELETE' THEN
+                    RETURN OLD;
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            """
+        )
+        await conn.execute(
+            f"""
+            CREATE TRIGGER group_retention_test_gate_trigger
+            BEFORE {trigger_event} ON groups
+            FOR EACH ROW EXECUTE FUNCTION group_retention_test_gate()
+            """
+        )
+
+
+async def _remove_group_lock_gate(pool):
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "DROP TRIGGER IF EXISTS group_retention_test_gate_trigger ON groups"
+        )
+        await conn.execute(
+            "DROP FUNCTION IF EXISTS group_retention_test_gate()"
+        )
+
+
+async def test_concurrent_return_commits_before_cleanup_and_protects_group(clean_db):
+    pool = clean_db
+    chat_id = 504
+    user_id = 9004
+    now = 20_000_000
+    lock_key = 830_504
+
+    await ensure_group(pool, chat_id)
+    await add_or_update_user(pool, chat_id, user_id, None, "Member")
+    await mark_group_departed(
+        pool, chat_id, now=now - GROUP_RETENTION_SECONDS
+    )
+    await _install_group_lock_gate(pool, "UPDATE", chat_id, lock_key)
+
+    gate_conn = await pool.acquire()
+    restore_task = cleanup_task = None
+    try:
+        await gate_conn.execute("SELECT pg_advisory_lock($1)", lock_key)
+        restore_task = asyncio.create_task(restore_group(pool, chat_id, now=now))
+        await _wait_for_lock_wait(pool, query_like="INSERT INTO groups%")
+        cleanup_task = asyncio.create_task(cleanup_expired_groups(pool, now=now))
+        await _wait_for_lock_wait(pool, query_contains="FOR UPDATE")
+        await gate_conn.execute("SELECT pg_advisory_unlock($1)", lock_key)
+
+        await restore_task
+        assert await cleanup_task == 0
+    finally:
+        await gate_conn.execute("SELECT pg_advisory_unlock($1)", lock_key)
+        await pool.release(gate_conn)
+        for task in (restore_task, cleanup_task):
+            if task is not None and not task.done():
+                await asyncio.gather(task, return_exceptions=True)
+        await _remove_group_lock_gate(pool)
+
+    async with pool.acquire() as conn:
+        assert await conn.fetchval(
+            "SELECT departed_at FROM groups WHERE group_id = $1", chat_id
+        ) is None
+        assert await conn.fetchval(
+            "SELECT count(*) FROM users WHERE chat_id = $1 AND user_id = $2",
+            chat_id,
+            user_id,
+        ) == 1
+
+
+async def test_concurrent_cleanup_deletes_first_then_return_recreates_group(clean_db):
+    pool = clean_db
+    chat_id = 505
+    user_id = 9005
+    now = 30_000_000
+    lock_key = 830_505
+
+    await ensure_group(pool, chat_id)
+    await add_or_update_user(pool, chat_id, user_id, None, "Member")
+    await mark_group_departed(
+        pool, chat_id, now=now - GROUP_RETENTION_SECONDS
+    )
+    await _install_group_lock_gate(pool, "DELETE", chat_id, lock_key)
+
+    gate_conn = await pool.acquire()
+    cleanup_task = restore_task = None
+    try:
+        await gate_conn.execute("SELECT pg_advisory_lock($1)", lock_key)
+        cleanup_task = asyncio.create_task(cleanup_expired_groups(pool, now=now))
+        await _wait_for_lock_wait(pool, query_like="DELETE FROM groups%")
+        restore_task = asyncio.create_task(restore_group(pool, chat_id, now=now))
+        await _wait_for_lock_wait(pool, query_like="INSERT INTO groups%")
+        await gate_conn.execute("SELECT pg_advisory_unlock($1)", lock_key)
+
+        assert await cleanup_task == 1
+        await restore_task
+    finally:
+        await gate_conn.execute("SELECT pg_advisory_unlock($1)", lock_key)
+        await pool.release(gate_conn)
+        for task in (cleanup_task, restore_task):
+            if task is not None and not task.done():
+                await asyncio.gather(task, return_exceptions=True)
+        await _remove_group_lock_gate(pool)
+
+    async with pool.acquire() as conn:
+        assert await conn.fetchval(
+            "SELECT departed_at FROM groups WHERE group_id = $1", chat_id
+        ) is None
+        assert await conn.fetchval(
+            "SELECT count(*) FROM users WHERE chat_id = $1 AND user_id = $2",
+            chat_id,
+            user_id,
+        ) == 0
 
 
 async def test_unpin_operations_coexist_for_one_user_and_current_pointer_moves(clean_db):

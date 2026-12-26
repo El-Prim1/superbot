@@ -21,9 +21,14 @@ class OperationRepository:
     reject_claims: set[str] = field(default_factory=set)
     fail_reads: bool = False
     events: list[str] = field(default_factory=list)
+    group_cleanup_times: list[int] = field(default_factory=list)
 
     async def get_dm_user_ids(self):
         return ()
+
+    async def cleanup_expired_groups(self, *, now):
+        self.group_cleanup_times.append(now)
+        return 0
 
     async def get_global_mute_unpin_operation(self, operation_id):
         self.events.append("read")
@@ -309,6 +314,21 @@ async def test_startup_recovers_expired_processing_and_restores_pending_only():
     }
     await service._restore_global_mute_pins()
     assert len(service.scheduler.jobs) == 2
+
+
+@pytest.mark.asyncio
+async def test_startup_restores_unpin_jobs_and_runs_group_retention_cleanup():
+    repo = OperationRepository()
+    repo.add("pending", due=900)
+    service, _ = make_service(repo, now=1000)
+    service.scheduler.running = False
+
+    await service.start()
+
+    assert repo.group_cleanup_times == [1000]
+    assert "zovbot:global_mute_unpin:pending" in service.scheduler.jobs
+    assert service.GROUP_CLEANUP_JOB_ID in service.scheduler.jobs
+    await service.stop()
 
 
 @pytest.mark.asyncio
