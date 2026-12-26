@@ -91,3 +91,8 @@ ADVOCATE_VALID_LIST_HEADER = (
     "<b>Текущий список:</b>\n<code>{numbered_players}</code>"
 )
 ADVOCATE_RESET_TEXT = "🔄 Сессия сброшена. Отправь новый список игроков:"
+
+AUTO_DELETE_EXEMPT_REPLY_TEXTS = (
+    "❓ Что умеет бот?",
+    "🏠 Главное меню",
+)

@@ -2,7 +2,7 @@
 
 ## 1. Project objective
 
-SuperBot is intended to become one Telegram bot and one application that combines the existing ZovBot group/DM features with the Mafia Assistant game functionality. The repository currently contains the migrated ZovBot components; Mafia Assistant migration has not started. `handlers/mafia/` exists but has no implementation.
+SuperBot combines the existing ZovBot group/DM features with Mafia Assistant functionality. Mafia migration through Stage 3.4 has added the behavioral contract, domain/services, isolated UI and isolated FSM infrastructure; Mafia user handlers and entry points are not connected.
 
 Approved target stack and deployment direction:
 
@@ -21,19 +21,20 @@ The project’s intended feature areas are:
 - **Mute**: per-chat/global mute rules and global-mute exceptions.
 - **User Settings**: private menus, per-chat modes, mute actions and pinned global-mute confirmations.
 - **Group lifecycle**: group membership tracking and 30-day retention.
-- **Mafia Assistant**: future game features; not migrated yet.
+- **Mafia Assistant**: Reveal, Lists and Advocate domain/services and isolated UI are migrated; FSM activity tracking and TTL cleanup infrastructure is implemented but not registered. User handlers and entry points remain future work.
 
 ## 2. Architecture and mandatory constraints
 
 ### Current layout
 
-- `domain/`: pure models and rules, including `domain/group/` and `domain/mute/`.
-- `services/`: application behavior and Protocol ports (`group`, `mute`, `notify`, `user`).
+- `domain/`: pure models and rules, including `domain/group/`, `domain/mute/` and `domain/mafia/`.
+- `services/`: application behavior and Protocol ports (`group`, `mute`, `notify`, `user`, `mafia`).
 - `infrastructure/db/`: asyncpg pool, repository functions and ordered SQL migrations.
 - `infrastructure/telegram/`: aiogram adapters and keyboards.
 - `infrastructure/scheduler/`: APScheduler lifecycle and ZovBot jobs.
 - `handlers/group/`, `handlers/private/`: ZovBot Telegram routers and handlers.
-- `handlers/mafia/`: currently empty of application behavior.
+- `handlers/mafia/`: isolated UI components and FSM middleware; no Mafia message/callback handlers or router registration.
+- `infrastructure/mafia/`: in-memory FSM activity registry and TTL cleanup worker.
 - `main.py`: constructs dependencies, registers routers and starts/stops scheduler, HTTP health endpoint and polling.
 - `tests/unit/`, `tests/integration/`: unit tests and PostgreSQL-backed integration tests.
 - `.github/workflows/ci.yml`: required `unit` and `integration` jobs.
@@ -47,7 +48,7 @@ The project’s intended feature areas are:
 - Preserve existing user-visible text, button order, callback data, command behavior and business semantics unless the user approves a change.
 - Reuse existing services/repositories/scheduler. Avoid parallel application architecture and unnecessary abstractions.
 - Do not introduce SQLite, pyTelegramBotAPI/`telebot`, Redis, distributed locks, blocking work, or `time.sleep`.
-- Do not start Mafia Assistant migration before the user approves the corresponding stage.
+- Do not start a Mafia Assistant stage before the user approves that stage. Keep Mafia UI, FSM and handlers isolated from ZovBot.
 
 ### Database and migration conventions
 
@@ -80,7 +81,7 @@ The project’s intended feature areas are:
 
 ## 3. Development progress
 
-Progress is verified against source files, migrations, Git history and available Actions runs. The project has completed the ZovBot migration steps listed below; this is not a claim that the whole SuperBot (including Mafia Assistant) is finished.
+Progress is verified against source files, migrations, Git history and available Actions runs. The ZovBot migration steps and Mafia stages listed below are complete as noted; this is not a claim that the whole SuperBot is finished.
 
 ### Foundation and database
 
@@ -147,19 +148,25 @@ Progress is verified against source files, migrations, Git history and available
 - GitHub Actions run [51918383072](https://github.com/El-Prim1/superbot/actions/runs/51918383072) passed: unit `112 passed`, PostgreSQL integration `124 passed`; no required job was skipped.
 - Commit: `e07ae27603fd05b202c1ab145c42dc4b6d5bcf69`. Live Telegram API and production deployment were not exercised.
 
+### Stage 3.1–3.4 — Mafia Assistant migration foundations
+
+- Stage 3.1 records the source behavior contract in `tests/fixtures/mafia_behavior_contract.json`.
+- Stage 3.2 migrates Reveal, Lists and Advocate domain logic and application services into `domain/mafia/` and `services/mafia/`.
+- Stage 3.3 adds isolated Mafia UI components under `handlers/mafia/ui/`; it does not add user handlers or a router.
+- Stage 3.4 adds a public-API-only FSM activity registry, per-session operation serialization, Mafia middleware and a 24-hour TTL worker. The middleware and worker share one registry; the middleware must be installed as outer middleware on all Mafia FSM routes for race protection to apply. aiogram exposes no atomic compare-and-clear; direct FSM writes outside that middleware are not covered and must not be introduced. No router, handlers, main.py wiring, worker startup or user entry points are added at this stage.
+- The latest Stage 3.3 commit is `1bf3135781590cea694f9b2cffa472328e106f15`; Stage 3.4 changes are recorded separately in Git history.
+
 ## 4. Current state and exact next task
 
-### Repository state after Step 2.8.4
+### Repository state after Stage 3.4
 
 - Branch: `main`.
-- Latest implementation commit: `e07ae27603fd05b202c1ab145c42dc4b6d5bcf69` (`Run group retention cleanup daily`).
-- Tracking: local `main` is aligned with `master/main`; remote named `master` points to `https://github.com/El-Prim1/superbot.git`.
-- Working tree was clean after pushing Step 2.8.4 implementation; this handoff update is a separate documentation-only change.
-- Step 2.8.4 status: complete; unit and PostgreSQL integration Actions jobs passed.
+- Remote named `master` points to `https://github.com/El-Prim1/superbot.git`; verify the current tracking SHA and worktree before starting another task.
+- Stage 3.4 adds infrastructure only. No Mafia router, handlers, main.py registration or user entry points are present.
 
-### Next task: Await explicit approval before the next stage
+### Next task: Await explicit approval before the next Mafia stage
 
-Step 2.8.4 is complete and verified. Do not begin another stage or Mafia Assistant migration until the user explicitly approves it.
+Stage 3.4 is complete. Do not begin a subsequent Mafia stage until the user explicitly approves it.
 
 ## 5. Development workflow and Git/CI
 
@@ -179,13 +186,12 @@ Step 2.8.4 is complete and verified. Do not begin another stage or Mafia Assista
 
 1. Read this file and `AGENT_RULES.md`.
 2. Verify branch, HEAD, working tree and current CI/source state; the values above describe the handoff creation point and may have changed.
-3. Read the current group membership handlers, group-related migrations/repositories, scheduler ports/lifecycle and relevant PostgreSQL integration fixtures.
-4. Step 2.8.4 — Final Integration Testing is complete and CI-verified; do not repeat it or run a general audit.
-5. Wait for the user's explicit approval before beginning another stage. Do not start Mafia Assistant migration.
-6. Preserve the architecture and constraints documented above; do not reopen completed decisions without concrete evidence of a defect.
+3. Inspect only the components directly required by the next user-approved stage; do not repeat completed audits.
+4. Wait for the user's explicit approval before beginning the next Mafia stage.
+5. Preserve the architecture and constraints documented above; do not reopen completed decisions without concrete evidence of a defect.
 
 ## Information not verified
 
 - Render deployment files/settings were not present in the repository file inventory; Render is the approved target from the Stage 2.8 specification, but deployment compatibility has not been checked or deployed.
 - The original ZovBot and Mafia Assistant source repositories are not present in this repository tree; this document records migrated behavior and approved requirements available in the project and handoff inputs.
-- Local PostgreSQL integration tests remain unavailable because `SUPABASE_TEST_DSN` is unset; the latest verified PostgreSQL result is CI run `51917282065`.
+- Local PostgreSQL integration tests remain unavailable because `SUPABASE_TEST_DSN` is unset; consult the relevant GitHub Actions run for the latest PostgreSQL result.
