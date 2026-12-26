@@ -107,7 +107,7 @@ class ZovBotScheduler:
         self._scheduler.add_job(
             self._cleanup_expired_groups,
             "interval",
-            hours=1,
+            days=1,
             id=self.GROUP_CLEANUP_JOB_ID,
             replace_existing=True,
         )

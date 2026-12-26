@@ -128,7 +128,7 @@ def test_weekly_job_registration_preserves_cadence_and_is_idempotent():
         service.GROUP_CLEANUP_JOB_ID
     ]
     assert cleanup_trigger == "interval"
-    assert cleanup_options["hours"] == 1
+    assert cleanup_options["days"] == 1
     assert cleanup_options["replace_existing"] is True
 
 
