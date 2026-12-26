@@ -1,0 +1,650 @@
+{
+  "source": {
+    "repository": "El-Prim1/mafia-assistant-bot",
+    "commit": "9959b35486a9fddf981930ddc48404abb35012cc",
+    "runtime": {
+      "docker_python": "3.11",
+      "aiogram": "3.30.0"
+    }
+  },
+  "reveal": {
+    "sources": [
+      "handlers/reveal.py:process_dummy_reveal_start",
+      "handlers/reveal.py:role_selection",
+      "handlers/reveal.py:process_table_dump",
+      "handlers/reveal.py:forwarded_reveal",
+      "modules/reveal/logic.py:process_role_selection",
+      "modules/reveal/logic.py:process_number_click",
+      "modules/reveal/logic.py:process_forwarded_reveal",
+      "modules/reveal/logic.py:process_template_selection",
+      "modules/reveal/texts.py:REVEAL_TEMPLATES",
+      "modules/reveal/parser.py:build_reveal_texts"
+    ],
+    "role_selection_screen": {
+      "text": "<b>🦹 Вскрыться за...</b>\n\nВыбери роль:",
+      "rows": [
+        [
+          ["🕵️‍♂️ Комиссар", "role:sherif"],
+          ["👨🏼‍⚕️ Доктор", "role:doctor"]
+        ],
+        [
+          ["🍺 Бомж", "role:homeless"],
+          ["💃🏼 Любовница", "role:mistress"]
+        ],
+        [
+          ["🔙 Назад", "navigation_back"]
+        ]
+      ]
+    },
+    "callbacks": {
+      "role": "role:sherif",
+      "number": "num:1",
+      "template": "select_tmpl:0"
+    },
+    "golden_texts": {
+      "start": "<b>🦹 Вскрыться за...</b>\n\nВыбери роль:",
+      "role_selection": "Выбрана роль: <b>{role_title}</b>\n\n• Перешли сообщение игрока {extra_text}• <b>ИЛИ</b> отправь сюда текстовый список всех игроков (1. Имя, 2. Имя...)",
+      "dump_loaded": "✅ Успешно загружено игроков: <b>{count}</b>.\nТеперь выбери нужного игрока на клавиатуре:",
+      "invalid_dump": "Не удалось распарсить список. Используй формат:\n1. Имя1\n2. Имя2",
+      "selected_number_result_prefix": "Заготовка готова! Скопируй в 1 клик 👇\n\n",
+      "forwarded_result_prefix": "Заготовка готова! Скопируй в 1 тап 👇\n\n",
+      "homeless_first_number": "К кому пришел: <b>{target}</b>\n\nТеперь выбери <b>кого ты там увидел</b> (второго игрока):",
+      "homeless_first_forward": "К кому пришел: <b>{target}</b>\n\nТеперь перешли сообщение того, <b>кого ты там увидел</b>:",
+      "forwarded_bot_notice": "Сообщения от ботов не используются для создания заготовки.",
+      "forwarded_name_unknown": "Не удалось определить имя из сообщения.",
+      "missing_forward": "Пожалуйста, перешли сообщение игрока или отправь список.",
+      "missing_role": "Ошибка контекста. Выбери роль заново.",
+      "missing_role_alert": "Ошибка: роль не выбрана."
+    },
+    "role_names": {
+      "sherif": "🕵️‍♂️ Комиссар",
+      "mistress": "💃🏼 Любовница",
+      "homeless": "🍺 Бомж",
+      "doctor": "👨🏼‍⚕️ Доктор"
+    },
+    "template_outputs_for_target_Алиса": {
+      "sherif": [
+        {
+          "raw": "Алиса - 🤵🏼 Мафия",
+          "html": "<code>Алиса - 🤵🏼 Мафия</code>"
+        },
+        {
+          "raw": "Кого будем проверять? \n\nТы ушёл проверять Алиса\n\nАлиса - 🤵🏼 Мафия",
+          "html": "<code>Кого будем проверять? \n\nТы ушёл проверять Алиса\n\nАлиса - 🤵🏼 Мафия</code>"
+        },
+        {
+          "raw": "Кого будем проверять? \n\nТы ушёл проверять Алиса\n\nАлиса - 🤵🏻 Дон",
+          "html": "<code>Кого будем проверять? \n\nТы ушёл проверять Алиса\n\nАлиса - 🤵🏻 Дон</code>"
+        }
+      ],
+      "mistress": {
+        "raw": "С кем будем спать? \n\nТы выбрал Алиса",
+        "html": "<code>С кем будем спать? \n\nТы выбрал Алиса</code>"
+      },
+      "doctor": {
+        "raw": "Кого будем лечить? \n\nТы выбрал Алиса",
+        "html": "<code>Кого будем лечить? \n\nТы выбрал Алиса</code>"
+      },
+      "homeless": {
+        "raw": "Ночью ты пришёл за бутылкой к Алиса и увидел там Борис",
+        "html": "<code>Ночью ты пришёл за бутылкой к Алиса и увидел там Борис</code>"
+      }
+    },
+    "html_escaping_case": {
+      "template": "{target} - 🤵🏼 Мафия",
+      "target": "<A&B>",
+      "expected_raw": "<A&B> - 🤵🏼 Мафия",
+      "expected_html": "<code>&lt;A&amp;B&gt; - 🤵🏼 Мафия</code>",
+      "source": "modules/reveal/parser.py:build_reveal_texts"
+    },
+    "number_keyboard": {
+      "rows": 6,
+      "buttons_per_row": [5, 5, 5, 5, 5, 5],
+      "numbers": [1, 30],
+      "label_with_name": "1. Алиса",
+      "name_truncation": 7
+    },
+    "player_dump_cases": [
+      {
+        "input": "1. Alice\n30. Zoe",
+        "handler_parser_expected": {
+          "1": "Alice",
+          "30": "Zoe"
+        },
+        "unused_reveal_parser_expected": {
+          "1": "Alice"
+        }
+      },
+      {
+        "input": "0. zero\n31. over\n1) one\n2- two\n3: @three",
+        "handler_parser_expected": {
+          "1": "one",
+          "2": "two",
+          "3": "three"
+        },
+        "unused_reveal_parser_expected": {
+          "1": "one",
+          "2": "two",
+          "3": "three"
+        }
+      },
+      {
+        "input": "1. first\n1. last",
+        "handler_parser_expected": {
+          "1": "last"
+        },
+        "unused_reveal_parser_expected": {
+          "1": "last"
+        }
+      },
+      {
+        "input": "99. top",
+        "handler_parser_expected": {},
+        "unused_reveal_parser_expected": {}
+      },
+      {
+        "input": "31. over",
+        "handler_parser_expected": {},
+        "unused_reveal_parser_expected": {},
+        "handler_effect": "The regex matches, so the handler shows a success screen with a count of zero and an empty 1–30 keyboard."
+      },
+      {
+        "input": "players: 4. Alice",
+        "handler_parser_expected": {
+          "4": "Alice"
+        },
+        "unused_reveal_parser_expected": {
+          "4": "Alice"
+        }
+      },
+      {
+        "input": "-1. Negative",
+        "handler_parser_expected": {
+          "1": "Negative"
+        },
+        "unused_reveal_parser_expected": {
+          "1": "Negative"
+        }
+      },
+      {
+        "input": "100. Hundred",
+        "handler_parser_expected": {},
+        "unused_reveal_parser_expected": {}
+      },
+      {
+        "input": "not a dump",
+        "handler_parser_expected": {},
+        "unused_reveal_parser_expected": {}
+      }
+    ],
+    "dump_pattern": "(\\d{1,2})\\s*[\\.\\)\\-:]\\s*@?([^\\n\\r]+)",
+    "forward_origins": [
+      {
+        "origin": "USER",
+        "name_source": "sender_user.first_name",
+        "bot_sender": "ignored with bot-origin notice"
+      },
+      {
+        "origin": "HIDDEN_USER",
+        "name_source": "sender_user_name"
+      },
+      {
+        "origin": "CHANNEL",
+        "name_source": "chat.title"
+      },
+      {
+        "origin": "CHAT",
+        "name_source": "author_signature, or Аноним when absent"
+      }
+    ],
+    "forward_edge_cases": [
+      {
+        "case": "Forwarded text matches the dump pattern",
+        "expected": "Parse as a player dump before resolving the forward origin."
+      },
+      {
+        "case": "Forwarded text has USER origin with sender_user.is_bot",
+        "expected": "Show the bot-origin notice and do not create a template."
+      },
+      {
+        "case": "Caption-only forwarded message with forward_origin",
+        "expected": "TypeError from DUMP_PATTERN.findall(None) before forward-origin resolution."
+      },
+      {
+        "case": "Unknown or empty origin name",
+        "expected": "Show the name-unknown notice."
+      }
+    ],
+    "special_cases": {
+      "sherif": "Forwards or selected player number send three separate candidate messages; select_tmpl:<idx> deletes the other two and leaves the copy/menu rows.",
+      "homeless": {
+        "first_target_data_key": "homeless_first_target",
+        "second_target": "Produces one copyable template containing both targets.",
+        "reset_after_selection": true
+      }
+    }
+  },
+  "lists": {
+    "sources": [
+      "handlers/lists.py:start_make_list",
+      "handlers/lists.py:forwarded_message_or_text",
+      "handlers/lists.py:ready_button",
+      "handlers/lists.py:process_number_click",
+      "handlers/lists.py:role_click",
+      "handlers/lists.py:process_dump_ready",
+      "handlers/lists.py:process_dump_reset",
+      "modules/lists/logic.py:process_forwarded_message_or_text",
+      "modules/lists/logic.py:process_ready_button",
+      "modules/lists/logic.py:process_role_click",
+      "modules/lists/texts.py",
+      "modules/lists/keyboards.py"
+    ],
+    "start_text": "<b>📋 Сделать список</b>\n\n• Перешли сообщения людей, которые открылись, а я сделаю список\n• <b>ИЛИ</b> отправь сюда текстовый список всех игроков (1. Имя, 2. Имя...) и составь его сам\n• Как закончишь, нажми <b>✅ Готово</b>",
+    "callbacks": {
+      "start": "make_list",
+      "automatic_ready": "list_ready",
+      "manual_number": "num:1",
+      "manual_role": "select_role:мж",
+      "manual_ready": "dump_list_ready",
+      "manual_reset": "dump_list_reset",
+      "back": "navigation_back"
+    },
+    "forward_origins": [
+      {
+        "origin": "USER",
+        "name_source": "sender_user.first_name",
+        "bot_sender": "Ignored without updating roles_dict or showing a preview."
+      },
+      {
+        "origin": "HIDDEN_USER",
+        "name_source": "sender_user_name"
+      },
+      {
+        "origin": "CHANNEL",
+        "name_source": "chat.title"
+      },
+      {
+        "origin": "CHAT",
+        "name_source": "author_signature, or Аноним when absent"
+      },
+      {
+        "origin": "missing or unresolved",
+        "expected": "No role is added and no preview is rendered."
+      }
+    ],
+    "golden_texts": {
+      "automatic_preview": "📋 <b>Предпросмотр списка ({count}):</b>\n\n{preview}\n\nПерешли следующее сообщение или нажми <b>✅ Готово</b> для получения копируемого списка.",
+      "automatic_empty_alert": "Вы еще не переслали ни одного сообщения с ролями!",
+      "automatic_collect_again": "Список сформирован! Можешь пересылать сообщения для нового списка 😉\n\nКак закончишь, нажми <b>✅ Готово</b>",
+      "manual_selected_player": "<i><b>{name}</b></i> является...",
+      "manual_role_preview": "✅ Накоплено ролей: <b>{count}</b>\n\n<b>Текущий список:</b>\n{preview}\n\nВыбери следующего игрока или нажми <b>✅ Готово</b>:",
+      "manual_empty_alert": "Список пуст! Сначала добавьте роли игрокам.",
+      "manual_ready_prefix": "Список готов! Скопируй в один клик 👇\n\n",
+      "manual_ready_complete": "Список отправлен! Можешь собрать новый или выбрать игроков заново:",
+      "manual_reset": "🔄 Список очищен. Выбери игрока для присвоения роли:",
+      "manual_reset_callback_answer": "Список сброшен"
+    },
+    "automatic_role_cases": [
+      {
+        "message_text": "мирный житель",
+        "expected_role": "мж",
+        "source": "modules/lists/logic.py:process_forwarded_message_or_text"
+      },
+      {
+        "message_text": "защита",
+        "expected_role": "битый",
+        "source": "modules/lists/logic.py:process_forwarded_message_or_text"
+      },
+      {
+        "message_text": "доктор мафия",
+        "expected_role": "мафия",
+        "source": "modules/lists/logic.py:process_forwarded_message_or_text"
+      },
+      {
+        "message_text": "обычный текст",
+        "expected_role": null,
+        "expected_effect": "No player role is added; with a valid forward origin the preview is still rendered."
+      }
+    ],
+    "manual_item_html_case": {
+      "template": "• {name} — {role}",
+      "name": "<Alice & Bob>",
+      "role": "мафия",
+      "expected_raw": "• <Alice & Bob> — мафия",
+      "expected_html": "• &lt;Alice &amp; Bob&gt; — мафия",
+      "source": "modules/lists/logic.py:build_reveal_texts"
+    },
+    "manual_roles": [
+      "мж",
+      "сч",
+      "мир",
+      "суик",
+      "комис",
+      "камик",
+      "серж",
+      "док",
+      "маня",
+      "дон",
+      "маф",
+      "бомж",
+      "люба",
+      "убийца",
+      "мэр",
+      "аферист",
+      "маг",
+      "стукач",
+      "поджиг",
+      "оборотень",
+      "жур"
+    ],
+    "manual_role_keyboard_row_sizes": [5, 5, 3, 3, 2, 2, 1],
+    "player_and_action_keyboard_row_sizes": [5, 5, 5, 5, 5, 5, 2, 1],
+    "player_dump_cases": [
+      {
+        "input": "1. Alice\n30. Zoe",
+        "expected": {
+          "1": "Alice",
+          "30": "Zoe"
+        }
+      },
+      {
+        "input": "0. zero\n31. over\n1) one\n2- two\n3: @three",
+        "expected": {
+          "1": "one",
+          "2": "two",
+          "3": "three"
+        }
+      },
+      {
+        "input": "1. first\n1. last",
+        "expected": {
+          "1": "last"
+        }
+      },
+      {
+        "input": "31. over",
+        "expected": {},
+        "handler_effect": "The regex matches, so the handler enters table_dump_ready with an empty table."
+      },
+      {
+        "input": "players: 4. Alice",
+        "expected": {
+          "4": "Alice"
+        },
+        "handler_effect": "The unanchored regex finds a numbered fragment inside surrounding text."
+      },
+      {
+        "input": "-1. Negative",
+        "expected": {
+          "1": "Negative"
+        },
+        "handler_effect": "The separator is not anchored; the regex matches the positive digit after the hyphen."
+      }
+    ],
+    "copy_keyboard": [
+      [
+        ["📋 Скопировать текст", "copy_text payload"]
+      ],
+      [
+        ["🏠 Главное меню", "back_main_menu"]
+      ]
+    ]
+  },
+  "advocate": {
+    "sources": [
+      "handlers/advocate.py:process_initial_list",
+      "handlers/advocate.py:game_log",
+      "handlers/advocate.py:reset_advocate",
+      "modules/advocate/advo_module.py:AdvocateHelper.parse_initial_players",
+      "modules/advocate/advo_module.py:AdvocateHelper.normalize_text",
+      "modules/advocate/advo_module.py:AdvocateHelper.filter_players_by_log",
+      "modules/advocate/logic.py:process_game_log"
+    ],
+    "strict_input_cases": [
+      {
+        "input": " 1. Alice\n02. @User_Name\n3.   Bob Jr.\n4.   \nnot numbered\n1) Ignored",
+        "expected_players": ["Alice", "@User_Name", "Bob Jr."]
+      },
+      {
+        "input": "1. Alice 2. Bob",
+        "expected_players": ["Alice 2. Bob"]
+      },
+      {
+        "input": "1) Alice\n2: Bob",
+        "expected_players": []
+      },
+      {
+        "input": "1. Alice\n1. Alice",
+        "expected_players": ["Alice", "Alice"]
+      },
+      {
+        "input": "",
+        "expected_players": []
+      }
+    ],
+    "normalization_cases": [
+      {
+        "input": "𝑨́lice, @User_Name!  ЁЖ",
+        "expected": "alice username еж",
+        "rules": ["NFKD", "remove Mn marks", "lowercase", "remove listed ASCII punctuation", "collapse whitespace"]
+      }
+    ],
+    "filter_case": {
+      "players": ["Alice", "Bob Smith", "@User_Name", "A", "Женя"],
+      "log": "ALICE видел Bob Smith; username @user_name; A Женя",
+      "expected_remaining": [],
+      "expected_excluded": ["Alice", "Bob Smith", "@User_Name", "A", "Женя"],
+      "matching": "Username token first; then normalized whole-name boundaries; then lowercase raw substring fallback."
+    },
+    "filter_edge_cases": [
+      {
+        "players": ["Ann"],
+        "log": "Joanne",
+        "expected_remaining": [],
+        "expected_excluded": ["Ann"],
+        "reason": "The normalized whole-name match fails, then raw substring fallback matches."
+      }
+    ],
+    "timing_and_concurrency": {
+      "debounce_seconds": 0.8,
+      "lock_key_fields": ["bot_id", "chat_id", "user_id", "thread_id"],
+      "lock_scope": "Serialize state read/filter/update and debounce redraw ownership; sleep occurs outside the lock.",
+      "redraw_guard": "After debounce, redraw only if last_processed_msg_id still equals this event's message_id.",
+      "scenarios": [
+        {
+          "initial_players": ["Alice", "Bob", "Carol"],
+          "events": [
+            {"message_id": 10, "log": "Alice", "at_seconds": 0.0},
+            {"message_id": 11, "log": "Bob", "at_seconds": 0.1}
+          ],
+          "expected_final_players": ["Carol"],
+          "expected_excluded": ["Alice", "Bob"],
+          "expected_redraws": 1,
+          "reason": "The first sleeping task observes a newer last_processed_msg_id and returns."
+        },
+        {
+          "initial_players": ["Alice", "Bob"],
+          "events": [
+            {"message_id": 20, "log": "Alice", "at_seconds": 0.0},
+            {"message_id": 21, "log": "unrelated text", "at_seconds": 0.1}
+          ],
+          "expected_final_players": ["Bob"],
+          "expected_excluded": ["Alice"],
+          "observed_redraws": 2,
+          "reason": "The second event excludes nobody and does not replace last_processed_msg_id; it redraws immediately, then the first event redraws after debounce.",
+          "status": "Confirmed duplicate-redraw edge in source; desired migration behavior needs an explicit decision."
+        }
+      ]
+    },
+    "callbacks": {
+      "start": "advocate_help",
+      "reset": "advocate_reset",
+      "back": "navigation_back"
+    },
+    "golden_texts": {
+      "start": "<b>🧑‍⚖️ Помощь Адвокату</b>\n\nОтправь мне <b>исходный список игроков (1. Имя, 2. Имя...)</b>",
+      "invalid_list": "⚠️ <b>Формат не распознан!</b>\n\nСписок должен содержать строки строго формата:\n<code>1. Вася\n2. Кирилл\n3. Маша</code>\n\nПопробуй отправить список ещё раз.",
+      "valid_list_header": "✅ <b>Список сохранен! Всего игроков: {count}</b>\n\nТеперь пересылай мне сообщения/логи бота.\nЯ буду автоматически исключать задействованных людей.\n\n<b>Текущий список:</b>\n<code>{numbered_players}</code>",
+      "empty_players": "Список игроков пуст! Нажмите кнопку сброса.",
+      "all_excluded": "❌ <b>Исключены все игроки! ({count})</b>\n\nВыбыли: {names}",
+      "some_remaining": "❌ <b>Всего исключено ({excluded_count}):</b> {excluded}\n\n🎯 <b>Возможных мафиози ({remaining_count}):</b>\n<code>{numbered_players}</code>",
+      "reset": "🔄 Сессия сброшена. Отправь новый список игроков:"
+    }
+  },
+  "ui_fsm": {
+    "sources": [
+      "handlers/main_menu.py",
+      "handlers/back_btn.py:navigate_back",
+      "utils/single_screen.py:send_or_edit_screen",
+      "utils/single_screen.py:reset_workflow_state",
+      "utils/keyboards.py:get_copy_keyboard",
+      "middlewares/auto_delete.py:AutoDeleteInputMiddleware",
+      "middlewares/last_activity.py:LastActivityMiddleware",
+      "main.py:fsm_cleanup_task"
+    ],
+    "golden_texts": {
+      "hello": "\n<b>♠️ Добро пожаловать!</b>\n\nЯ — твой тактический помощник для игры в онлайн-мафию. 🕵️\n\nЗдесь ты можешь быстро:\n\n🦹 <b>Создать лже-вскрытие</b> — подготовить нужный текст за несколько действий.\n\n📋 <b>Работать со списками</b> — создавать и удобно обрабатывать игровые списки.\n\n⚖️ <b>Использовать помощника адвоката</b> — анализировать игровые сообщения и сокращать круг возможных кандидатов.\n\nЯ не играю за тебя и не принимаю решения вместо тебя — моя задача помочь быстрее справляться с рутинными действиями во время партии.\n\n<b>Выбирай нужный инструмент и начинаем. 👇</b>\n\n<blockquote>🧑‍💻 По любым вопросам писать @sk1nheady.</blockquote>\n",
+      "possibilities": "\n<b>❓ Что умеет бот?</b>\n\nБот создан, чтобы помогать быстро обрабатывать игровую информацию и выполнять рутинные действия во время партии.\n\n🦹 <b>Лже-вскрытия</b>\nСоздавай готовые варианты вскрытий за разные роли и экономь время на подготовке текста.\n\n📋 <b>Списки</b>\nРаботай со списками игроков: создавай, редактируй и быстро получай нужную информацию.\n\n⚖️ <b>Помощник адвоката</b>\nЗагружай игровые данные и используй их для поиска возможных кандидатов и анализа ситуации.\n\n<b>Выбирай нужный инструмент в меню и используй его прямо во время игры.</b> ♠️\n",
+      "main_menu": "\n🏠 <b>Главное меню</b>\n\nВыберите нужный раздел для получения заготовок и инструментов:\n"
+    },
+    "main_menu_callbacks": [
+      ["🦹 Вскрыться за...", "dummy_reveal"],
+      ["🧑‍⚖️ Помощь Адвокату", "advocate_help"],
+      ["📋 Сделать список", "make_list"]
+    ],
+    "inline_main_menu_row_sizes": [2, 1],
+    "reply_menu_buttons": ["❓ Что умеет бот?", "🏠 Главное меню"],
+    "reply_menu_row_sizes": [2],
+    "fsm_transitions": [
+      {
+        "from": "start or main-menu reply",
+        "event": "CommandStart or reply text",
+        "to": "no active workflow state",
+        "effect": "Reset workflow state; render main menu and store main_message_id."
+      },
+      {
+        "from": "Reveal role chooser",
+        "event": "role:<role_key>",
+        "to": "RevealState.waiting_for_number_or_forward",
+        "data": ["selected_role", "table_players", "homeless_first_target", "sheriff_messages"]
+      },
+      {
+        "from": "RevealState.waiting_for_number_or_forward",
+        "event": "valid player dump",
+        "to": "RevealState.waiting_for_number_or_forward",
+        "effect": "Store player map and show 1–30 number keyboard."
+      },
+      {
+        "from": "RevealState.waiting_for_number_or_forward",
+        "event": "homeless first target",
+        "to": "RevealState.waiting_for_number_or_forward",
+        "data": ["homeless_first_target"]
+      },
+      {
+        "from": "Lists start",
+        "event": "make_list",
+        "to": "CreateList.waiting_for_messages",
+        "data": ["roles_dict", "manual_list", "table_players"]
+      },
+      {
+        "from": "CreateList.waiting_for_messages",
+        "event": "recognized player dump",
+        "to": "CreateList.table_dump_ready",
+        "effect": "Store parsed player map."
+      },
+      {
+        "from": "CreateList.waiting_for_messages",
+        "event": "list_ready with roles",
+        "to": "CreateList.waiting_for_messages",
+        "effect": "Send copyable result, clear roles_dict, retain collection workflow."
+      },
+      {
+        "from": "Advocate start",
+        "event": "advocate_help",
+        "to": "AdvocateState.waiting_for_players_list"
+      },
+      {
+        "from": "AdvocateState.waiting_for_players_list",
+        "event": "valid numbered list",
+        "to": "AdvocateState.active_session",
+        "data": ["players", "all_excluded"]
+      },
+      {
+        "from": "AdvocateState.active_session",
+        "event": "advocate_reset",
+        "to": "AdvocateState.waiting_for_players_list"
+      },
+      {
+        "from": "any screen with navigation history",
+        "event": "navigation_back",
+        "to": "previous stored state and screen",
+        "effect": "Restore snapshot and edit callback message; alert if no history."
+      },
+      {
+        "from": "any workflow",
+        "event": "back_main_menu",
+        "to": "no active workflow state",
+        "effect": "Clear workflow data while retaining screen/navigation keys; force a new main-menu message."
+      }
+    ],
+    "navigation_history_limit": 30,
+    "auto_delete": {
+      "routers": ["reveal_router", "list_builder_router", "advocate_router"],
+      "event_type": "Message only",
+      "condition": "FSM state is not None",
+      "exempt_reply_texts": ["❓ Что умеет бот?", "🏠 Главное меню"],
+      "telegram_api_error": "Caught and ignored; handler continues.",
+      "unexpected_error": "Logged; handler continues."
+    },
+    "ttl": {
+      "seconds": 86400,
+      "cleanup_interval_seconds": 60,
+      "timestamp_written": "Before each update when an FSMContext is present.",
+      "expired_test_condition": "now - last_activity > 86400",
+      "implementation": "main.py iterates and deletes entries from MemoryStorage.storage."
+    },
+    "screen_api_error_behavior": {
+      "message_is_not_modified": "Return without sending replacement.",
+      "known_lost_or_uneditable_message": "Warn and send a new screen.",
+      "other_TelegramBadRequest_during_edit": "Re-raise.",
+      "other_TelegramAPIError_during_edit": "Log and attempt to send a new screen.",
+      "TelegramAPIError_during_send": "Log and return None."
+    }
+  },
+  "known_discrepancies": [
+    {
+      "issue": "Reveal has two parser implementations with different limits.",
+      "used_path": "handlers/reveal.py imports utils.table_dump.parse_table_dump; that parser accepts 1–30.",
+      "unused_path": "modules/reveal/parser.py:parse_table_dump accepts 1–20.",
+      "migration_contract": "Use handler-path behavior; retain the 20/30 difference only as a documented source discrepancy."
+    },
+    {
+      "issue": "Lists logic contains a backslash inside an f-string expression.",
+      "source": "modules/lists/logic.py:process_forwarded_message_or_text, preview_text assignment.",
+      "compatibility": "Dockerfile pins Python 3.11; this expression requires Python 3.12+ grammar.",
+      "migration_contract": "Make only a syntax-compatible equivalent and assert identical rendered preview."
+    },
+    {
+      "issue": "Caption-only forwarded Reveal message can fail before origin handling.",
+      "source": "handlers/reveal.py:forwarded_reveal routes F.forward_origin; modules/reveal/logic.py:process_forwarded_reveal calls DUMP_PATTERN.findall(message.text).",
+      "observed_path": "When message.text is None, re.Pattern.findall receives None and raises TypeError.",
+      "status": "Confirmed source defect; intended behavior for caption-only forwarded messages is not established."
+    },
+    {
+      "issue": "Invalid-but-regex-matching player dumps still enter the manual state.",
+      "source": "handlers/reveal.py:process_table_dump; handlers/lists.py:forwarded_message_or_text; utils/table_dump.py:parse_table_dump.",
+      "example": "31. over matches DUMP_PATTERN, parses to an empty map, and transitions Lists to table_dump_ready / Reveal shows a zero-player success screen.",
+      "status": "Observed behavior; whether to preserve or correct should be decided during migration, not silently in this contract."
+    },
+    {
+      "issue": "Template-selection deletes unchosen messages with a broad silent exception handler.",
+      "source": "modules/reveal/logic.py:process_template_selection.",
+      "status": "Deletion failures are ignored; selected message cleanup continues. No distinction by Telegram error type."
+    },
+    {
+      "issue": "Auto-delete ignores TelegramAPIError but logs unexpected exceptions.",
+      "source": "middlewares/auto_delete.py:AutoDeleteInputMiddleware.",
+      "status": "In both cases the user handler continues."
+    }
+  ]
+}
