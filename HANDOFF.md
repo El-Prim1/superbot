@@ -181,11 +181,19 @@ Progress is verified against source files, migrations, Git history and available
 - `AdvocateSessionKey` preserves every aiogram 3.30.0 `StorageKey` field: bot, chat, user, thread, business connection, and destiny.
 - A repository-wide source search found production FSM writes only in Mafia handlers, Mafia screen helpers, and the approved TTL maintenance worker; no other feature writes data to the same FSM keys. Full TTL `clear()` therefore remains within the approved data scope.
 - Local Step 3.8 Step 2 verification: target Mafia FSM/lifecycle/Advocate tests `46 passed`; full unit suite `243 passed`; `python -m compileall -q .`, `git diff --check`, and Mafia Domain/Services import-boundary checks passed. Local PostgreSQL was unavailable because `SUPABASE_TEST_DSN` is unset; CI integration remains required.
-- Step 3.8 Step 2 is complete. The next stage is Stage 3.8 Step 4 — Runtime Integration; do not begin Stage 4.
+- Stage 3.8 Step 2 is complete. Step 3, Runtime Integration Audit, was completed read-only.
+- Stage 3.8 is closed without executing Step 4. Runtime Integration is deferred to Stage 4 because ZovBot's group-message and private-callback catch-all handlers overlap Mafia updates, and there is no exclusive update-routing criterion that guarantees ownership independently of router registration order. Defining that criterion belongs to Stage 4; do not add a temporary routing workaround in Step 4.
 
-### Next task: Stage 3.8 Step 4 — Runtime Integration
+### Next planned stage: Stage 4 — Module routing and Runtime Integration
 
-The next approved stage is Stage 3.8 Step 4 — Runtime Integration. Follow the architecture and constraints above; do not implement Stage 4 features such as a shared menu, active-module selection or Mafia user entry points.
+Stage 4 has not started. Its plan includes defining exclusive update routing between ZovBot and Mafia, then implementing the deferred Runtime Integration without relying on router registration order. Preserve one-update/one-module handling and the existing ZovBot behavior.
+
+Future integration requirements:
+
+- Install one `MafiaFsmMiddleware` instance exactly once on the root Mafia router's `message` and `callback_query` observers. Child routers must not install it again. Advocate deferred callbacks must propagate through the root Mafia router and this middleware.
+- `MafiaFsmLifecycle` is the sole owner of Mafia FSM-component shutdown, including the TTL worker and Advocate deferred tasks. Remove Advocate's duplicate router-level shutdown callback registration so each shutdown action has one owner.
+- Keep ZovBot and Mafia middleware and module lifecycles separate. The application-level shutdown coordinates both lifecycles; preserve `FSMStrategy.USER_IN_CHAT`.
+- Do not add a shared menu, active-module switching, or Mafia user entry points except as explicitly approved Stage 4 scope.
 
 ## 5. Development workflow and Git/CI
 
@@ -206,7 +214,7 @@ The next approved stage is Stage 3.8 Step 4 — Runtime Integration. Follow the 
 1. Read this file and `AGENT_RULES.md`.
 2. Verify branch, HEAD, working tree and current CI/source state; the values above describe the handoff creation point and may have changed.
 3. Inspect only the components directly required by the next user-approved stage; do not repeat completed audits.
-4. Work on Stage 3.8 Step 4 — Runtime Integration only when explicitly requested.
+4. Stage 3.8 is closed; do not execute its deferred Step 4. Begin Stage 4 only when explicitly requested.
 5. Preserve the root Mafia middleware and shared registry wiring described above; do not attach the same non-reentrant middleware twice in a route path.
 6. Preserve the architecture and constraints documented above; do not reopen completed decisions without concrete evidence of a defect.
 
