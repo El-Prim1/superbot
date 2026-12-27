@@ -1,0 +1,580 @@
+import asyncio
+import json
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from aiogram import Bot, Dispatcher, Router, types
+from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    DeleteMessage,
+    EditMessageText,
+    SendMessage,
+)
+
+from domain.mafia.advocate import build_advocate_summary
+from handlers.mafia.advocate import create_advocate_router
+from handlers.mafia.advocate_states import AdvocateState
+from handlers.mafia.middleware import MafiaFsmMiddleware
+from handlers.mafia.screens import MAIN_MESSAGE_ID_KEY
+from handlers.mafia.ui.navigation import BACK_TEXT, HOME_CALLBACK, HOME_TEXT
+from infrastructure.mafia.fsm_activity import MafiaSessionActivityRegistry
+from services.mafia.advocate import BATCH_DEBOUNCE_DELAY
+
+
+class RecordingTelegramSession(BaseSession):
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[Any] = []
+        self.messages: dict[tuple[int, int], types.Message] = {}
+        self.sent_messages: list[types.Message] = []
+        self.next_message_id = 100
+        self.failures: list[tuple[type, type[Exception], str]] = []
+        self.block_delete = False
+        self.delete_entered = asyncio.Event()
+        self.delete_release = asyncio.Event()
+
+    async def close(self) -> None:
+        return None
+
+    async def stream_content(
+        self,
+        url: str,
+        headers: dict[str, Any] | None = None,
+        timeout: int = 30,
+        chunk_size: int = 65536,
+        raise_for_status: bool = True,
+    ) -> AsyncGenerator[bytes, None]:
+        if False:
+            yield b""
+
+    async def make_request(self, bot: Bot, method, timeout: int | None = None):
+        self.calls.append(method)
+        for index, (method_type, error_type, message) in enumerate(self.failures):
+            if isinstance(method, method_type):
+                del self.failures[index]
+                raise error_type(method, message)
+
+        if isinstance(method, DeleteMessage):
+            if self.block_delete:
+                self.block_delete = False
+                self.delete_entered.set()
+                await self.delete_release.wait()
+            return True
+        if isinstance(method, SendMessage):
+            message = self._make_message(
+                bot,
+                method.chat_id,
+                self.next_message_id,
+                text=method.text,
+                reply_markup=method.reply_markup,
+            )
+            self.next_message_id += 1
+            self.messages[(message.chat.id, message.message_id)] = message
+            self.sent_messages.append(message)
+            return message
+        if isinstance(method, EditMessageText):
+            message = self._make_message(
+                bot,
+                method.chat_id,
+                method.message_id,
+                text=method.text,
+                reply_markup=method.reply_markup,
+            )
+            self.messages[(message.chat.id, message.message_id)] = message
+            return message
+        if isinstance(method, AnswerCallbackQuery):
+            return True
+        raise AssertionError(f"Unexpected Telegram method: {type(method).__name__}")
+
+    def seed_message(
+        self,
+        bot: Bot,
+        chat_id: int,
+        message_id: int,
+        text: str,
+    ) -> types.Message:
+        message = self._make_message(bot, chat_id, message_id, text=text)
+        self.messages[(chat_id, message_id)] = message
+        return message
+
+    @staticmethod
+    def _make_message(
+        bot: Bot,
+        chat_id: int | str | None,
+        message_id: int | None,
+        *,
+        text: str | None = None,
+        reply_markup: types.InlineKeyboardMarkup | None = None,
+    ) -> types.Message:
+        assert chat_id is not None and message_id is not None
+        numeric_chat_id = int(chat_id)
+        return types.Message(
+            message_id=message_id,
+            date=datetime.now(timezone.utc),
+            chat=types.Chat(
+                id=numeric_chat_id,
+                type="private" if numeric_chat_id > 0 else "supergroup",
+            ),
+            from_user=types.User(
+                id=bot.id,
+                is_bot=True,
+                first_name="Test bot",
+            ),
+            text=text,
+            reply_markup=reply_markup,
+        ).as_(bot)
+
+
+class ControlledSleep:
+    def __init__(self) -> None:
+        self.delays: list[float] = []
+        self._releases: list[asyncio.Future[None]] = []
+        self._call_waiters: dict[int, asyncio.Event] = {}
+
+    async def __call__(self, delay: float) -> None:
+        self.delays.append(delay)
+        future = asyncio.get_running_loop().create_future()
+        self._releases.append(future)
+        for count, event in tuple(self._call_waiters.items()):
+            if len(self.delays) >= count:
+                event.set()
+                del self._call_waiters[count]
+        await future
+
+    async def wait_for_calls(self, count: int) -> None:
+        if len(self.delays) >= count:
+            return
+        event = self._call_waiters.setdefault(count, asyncio.Event())
+        await event.wait()
+
+    def release(self, index: int) -> None:
+        future = self._releases[index]
+        if not future.done():
+            future.set_result(None)
+
+
+class TaskTrackingRegistry(MafiaSessionActivityRegistry):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lock_owners: dict[StorageKey, asyncio.Task | None] = {}
+        self.events_started = 0
+        self.events_completed = 0
+        self._start_waiters: dict[int, asyncio.Event] = {}
+        self._completion_waiters: dict[int, asyncio.Event] = {}
+
+    def begin_event(self, key: StorageKey) -> None:
+        super().begin_event(key)
+        self.events_started += 1
+        self._signal_waiters(self._start_waiters, self.events_started)
+
+    def end_event(self, key: StorageKey) -> None:
+        super().end_event(key)
+        self.events_completed += 1
+        self._signal_waiters(self._completion_waiters, self.events_completed)
+
+    @asynccontextmanager
+    async def session_lock(self, key: StorageKey):
+        async with super().session_lock(key):
+            self.lock_owners[key] = asyncio.current_task()
+            try:
+                yield
+            finally:
+                del self.lock_owners[key]
+
+    async def wait_for_started(self, count: int) -> None:
+        if self.events_started >= count:
+            return
+        event = self._start_waiters.setdefault(count, asyncio.Event())
+        await event.wait()
+
+    async def wait_for_completed(self, count: int) -> None:
+        if self.events_completed >= count:
+            return
+        event = self._completion_waiters.setdefault(count, asyncio.Event())
+        await event.wait()
+
+    @staticmethod
+    def _signal_waiters(
+        waiters: dict[int, asyncio.Event],
+        current_count: int,
+    ) -> None:
+        for count, event in tuple(waiters.items()):
+            if current_count >= count:
+                event.set()
+                del waiters[count]
+
+
+class LockCheckingMemoryStorage(MemoryStorage):
+    def __init__(self, registry: TaskTrackingRegistry) -> None:
+        super().__init__()
+        self.registry = registry
+        self.allow_setup_writes = True
+        self.mutation_tasks: list[asyncio.Task | None] = []
+
+    def _assert_middleware_lock(self, key: StorageKey) -> None:
+        if self.allow_setup_writes:
+            return
+        task = asyncio.current_task()
+        assert self.registry.lock_owners.get(key) is task
+        self.mutation_tasks.append(task)
+
+    async def set_state(self, key: StorageKey, state: str | None = None) -> None:
+        self._assert_middleware_lock(key)
+        await super().set_state(key, state)
+
+    async def set_data(self, key: StorageKey, data: dict) -> None:
+        self._assert_middleware_lock(key)
+        await super().set_data(key, data)
+
+
+@dataclass
+class AppParts:
+    dispatcher: Dispatcher
+    bot: Bot
+    router: Router
+    session: RecordingTelegramSession
+    storage: LockCheckingMemoryStorage
+    registry: TaskTrackingRegistry
+    sleep: ControlledSleep
+    key: StorageKey
+
+
+@pytest.fixture
+def contract() -> dict[str, Any]:
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "mafia_behavior_contract.json"
+    )
+    return json.loads(path.read_text(encoding="utf-8"))["advocate"]
+
+
+@pytest.fixture
+async def app_parts():
+    registry = TaskTrackingRegistry()
+    storage = LockCheckingMemoryStorage(registry)
+    session = RecordingTelegramSession()
+    bot = Bot(token="123456789:TEST_TOKEN_12345", session=session)
+    dispatcher = Dispatcher(storage=storage)
+    sleep = ControlledSleep()
+    router = create_advocate_router(
+        bot,
+        storage,
+        MafiaFsmMiddleware(registry),
+        sleep=sleep,
+    )
+    dispatcher.include_router(router)
+
+    key = StorageKey(bot_id=bot.id, chat_id=55, user_id=55)
+    await FSMContext(storage, key).update_data(**{MAIN_MESSAGE_ID_KEY: 1})
+    session.seed_message(bot, chat_id=55, message_id=1, text="Main screen")
+    storage.allow_setup_writes = False
+
+    yield AppParts(
+        dispatcher=dispatcher,
+        bot=bot,
+        router=router,
+        session=session,
+        storage=storage,
+        registry=registry,
+        sleep=sleep,
+        key=key,
+    )
+    await router.emit_shutdown(bot=bot)
+    await bot.session.close()
+
+
+def _user() -> types.User:
+    return types.User(id=55, is_bot=False, first_name="Игрок")
+
+
+def _source_message(
+    message_id: int,
+    bot: Bot,
+    *,
+    text: str | None = None,
+    caption: str | None = None,
+) -> types.Message:
+    return types.Message(
+        message_id=message_id,
+        date=datetime.now(timezone.utc),
+        chat=types.Chat(id=55, type="private"),
+        from_user=_user(),
+        text=text,
+        caption=caption,
+    ).as_(bot)
+
+
+async def _feed_message(
+    app: AppParts,
+    message: types.Message,
+    update_id: int,
+) -> Any:
+    return await app.dispatcher.feed_update(
+        app.bot,
+        types.Update(update_id=update_id, message=message),
+    )
+
+
+async def _feed_callback(
+    app: AppParts,
+    data: str,
+    update_id: int,
+) -> Any:
+    callback = types.CallbackQuery(
+        id=f"callback-{update_id}",
+        from_user=_user(),
+        chat_instance="private-chat",
+        message=app.session.messages[(55, 1)],
+        data=data,
+    ).as_(app.bot)
+    return await app.dispatcher.feed_update(
+        app.bot,
+        types.Update(update_id=update_id, callback_query=callback),
+    )
+
+
+async def _start_advocate(app: AppParts, update_id: int = 1) -> None:
+    await _feed_callback(app, "advocate_help", update_id)
+
+
+async def _submit_players(
+    app: AppParts,
+    raw_text: str,
+    update_id: int = 2,
+    *,
+    caption: bool = False,
+) -> types.Message:
+    await _feed_message(
+        app,
+        _source_message(
+            update_id,
+            app.bot,
+            text=None if caption else raw_text,
+            caption=raw_text if caption else None,
+        ),
+        update_id,
+    )
+    return app.session.messages[(55, 1)]
+
+
+def _inline_rows(markup: types.InlineKeyboardMarkup):
+    return [
+        [(button.text, button.callback_data) for button in row]
+        for row in markup.inline_keyboard
+    ]
+
+
+def _summary_edits(session: RecordingTelegramSession) -> list[EditMessageText]:
+    return [
+        method
+        for method in session.calls
+        if isinstance(method, EditMessageText)
+        and method.text.startswith("❌ <b>")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_advocate_start_and_caption_list_match_contract(app_parts, contract):
+    app = app_parts
+    await _start_advocate(app)
+
+    start_screen = app.session.messages[(55, 1)]
+    assert start_screen.text == contract["golden_texts"]["start"]
+    assert await FSMContext(app.storage, app.key).get_state() == (
+        AdvocateState.waiting_for_players_list.state
+    )
+
+    valid_text = await _submit_players(
+        app,
+        "1. Alice's & <Admin>\n2. Bob",
+        caption=True,
+    )
+    assert valid_text.text == contract["golden_texts"]["valid_list_header"].format(
+        count=2,
+        numbered_players="1. Alice's &amp; &lt;Admin&gt;\n2. Bob",
+    )
+    assert _inline_rows(valid_text.reply_markup) == [
+        [("🔄 Сбросить / Новая игра", "advocate_reset")],
+        [(BACK_TEXT, "navigation_back")],
+    ]
+
+    state = FSMContext(app.storage, app.key)
+    assert await state.get_state() == AdvocateState.active_session.state
+    data = await state.get_data()
+    assert data["players"] == ("Alice's & <Admin>", "Bob")
+    assert data["all_excluded"] == ()
+    assert app.registry.last_activity(app.key) is not None
+    assert app.storage.mutation_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_text", ["Alice", "1: Alice"])
+async def test_advocate_rejects_invalid_initial_lists(app_parts, contract, raw_text):
+    app = app_parts
+    await _start_advocate(app)
+
+    screen = await _submit_players(app, raw_text)
+
+    assert screen.text == contract["golden_texts"]["invalid_list"]
+    state = FSMContext(app.storage, app.key)
+    assert await state.get_state() == AdvocateState.waiting_for_players_list.state
+    assert "players" not in await state.get_data()
+
+
+@pytest.mark.asyncio
+async def test_advocate_unicode_username_and_html_results_are_accumulated(
+    app_parts,
+):
+    app = app_parts
+    await _start_advocate(app)
+    await _submit_players(
+        app,
+        "1. Álice\n2. Player @mafia_42\n3. Bob & Co",
+    )
+
+    await _feed_message(app, _source_message(3, app.bot, text="Alice"), 3)
+    await app.sleep.wait_for_calls(1)
+    await _feed_message(app, _source_message(4, app.bot, text="mafia42"), 4)
+    await app.sleep.wait_for_calls(2)
+
+    app.sleep.release(0)
+    await app.registry.wait_for_completed(app.registry.events_completed + 1)
+    app.sleep.release(1)
+    await app.registry.wait_for_completed(app.registry.events_completed + 1)
+
+    expected = build_advocate_summary(
+        ("Bob & Co",),
+        ("Álice", "Player @mafia_42"),
+    )
+    screen = app.session.messages[(55, 1)]
+    assert screen.text == expected.text
+    assert "Bob &amp; Co" in screen.text
+    assert len(_summary_edits(app.session)) == 1
+    data = await FSMContext(app.storage, app.key).get_data()
+    assert data["players"] == ("Bob & Co",)
+    assert data["all_excluded"] == ("Álice", "Player @mafia_42")
+    assert app.sleep.delays == [BATCH_DEBOUNCE_DELAY, BATCH_DEBOUNCE_DELAY]
+
+
+@pytest.mark.asyncio
+async def test_advocate_concurrent_updates_are_serialized_and_publish_latest_once(
+    app_parts,
+):
+    app = app_parts
+    await _start_advocate(app)
+    await _submit_players(app, "1. Alice\n2. Bob\n3. Carol")
+
+    app.session.block_delete = True
+    first = asyncio.create_task(
+        _feed_message(app, _source_message(3, app.bot, text="Alice"), 3)
+    )
+    await app.session.delete_entered.wait()
+    second = asyncio.create_task(
+        _feed_message(app, _source_message(4, app.bot, text="Bob"), 4)
+    )
+    await app.registry.wait_for_started(4)
+    app.session.delete_release.set()
+    await asyncio.gather(first, second)
+    await app.sleep.wait_for_calls(2)
+
+    app.sleep.release(0)
+    await app.registry.wait_for_completed(app.registry.events_completed + 1)
+    assert _summary_edits(app.session) == []
+    app.sleep.release(1)
+    await app.registry.wait_for_completed(app.registry.events_completed + 1)
+
+    data = await FSMContext(app.storage, app.key).get_data()
+    assert data["players"] == ("Carol",)
+    assert data["all_excluded"] == ("Alice", "Bob")
+    assert len(_summary_edits(app.session)) == 1
+    assert app.session.messages[(55, 1)].text == build_advocate_summary(
+        ("Carol",),
+        ("Alice", "Bob"),
+    ).text
+    assert app.storage.mutation_tasks
+
+
+@pytest.mark.asyncio
+async def test_advocate_unchanged_events_do_not_schedule_or_redraw(app_parts):
+    app = app_parts
+    await _start_advocate(app)
+    await _submit_players(app, "1. Alice\n2. Bob")
+
+    await _feed_message(app, _source_message(3, app.bot, text="Alice"), 3)
+    await app.sleep.wait_for_calls(1)
+    await _feed_message(app, _source_message(4, app.bot, text="unrelated text"), 4)
+    await _feed_message(app, _source_message(5, app.bot, text="Alice"), 5)
+    assert len(app.sleep.delays) == 1
+
+    app.sleep.release(0)
+    await app.registry.wait_for_completed(app.registry.events_completed + 1)
+    assert len(_summary_edits(app.session)) == 1
+    await _feed_message(app, _source_message(6, app.bot, text="Alice"), 6)
+    assert len(app.sleep.delays) == 1
+    assert len(_summary_edits(app.session)) == 1
+    assert app.session.messages[(55, 1)].text == build_advocate_summary(
+        ("Bob",),
+        ("Alice",),
+    ).text
+
+
+@pytest.mark.asyncio
+async def test_advocate_deferred_telegram_edit_failure_uses_screen_fallback(app_parts):
+    app = app_parts
+    await _start_advocate(app)
+    await _submit_players(app, "1. Alice\n2. Bob")
+
+    app.session.failures.append(
+        (EditMessageText, TelegramBadRequest, "message to edit not found")
+    )
+    await _feed_message(app, _source_message(3, app.bot, text="Alice"), 3)
+    await app.sleep.wait_for_calls(1)
+    app.sleep.release(0)
+    await app.registry.wait_for_completed(app.registry.events_completed + 1)
+
+    summary = build_advocate_summary(("Bob",), ("Alice",))
+    assert app.session.sent_messages[-1].text == summary.text
+    data = await FSMContext(app.storage, app.key).get_data()
+    assert data["main_message_id"] == app.session.sent_messages[-1].message_id
+    assert data["players"] == ("Bob",)
+    assert data["all_excluded"] == ("Alice",)
+    assert data["_navigation_current_screen"]["text"] == summary.text
+
+
+@pytest.mark.asyncio
+async def test_advocate_reset_invalidates_pending_debounce_and_returns_to_waiting(
+    app_parts,
+    contract,
+):
+    app = app_parts
+    await _start_advocate(app)
+    await _submit_players(app, "1. Alice\n2. Bob")
+    await _feed_message(app, _source_message(3, app.bot, text="Alice"), 3)
+    await app.sleep.wait_for_calls(1)
+
+    await _feed_callback(app, "advocate_reset", 4)
+    reset_screen = app.session.messages[(55, 1)]
+    assert reset_screen.text == contract["golden_texts"]["reset"]
+    assert _inline_rows(reset_screen.reply_markup) == [[(HOME_TEXT, HOME_CALLBACK)]]
+    assert (
+        await FSMContext(app.storage, app.key).get_state()
+        == AdvocateState.waiting_for_players_list.state
+    )
+
+    app.sleep.release(0)
+    await app.registry.wait_for_completed(app.registry.events_completed + 1)
+    assert len(_summary_edits(app.session)) == 0
+    assert await FSMContext(app.storage, app.key).get_state() == (
+        AdvocateState.waiting_for_players_list.state
+    )

@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from domain.mafia.advocate import (
     EMPTY_PLAYERS_TEXT,
@@ -17,6 +18,12 @@ from services.mafia.ports import (
 
 
 BATCH_DEBOUNCE_DELAY = 0.8
+
+
+@dataclass(frozen=True, slots=True)
+class AdvocateGameLogUpdate:
+    published: bool = False
+    pending_token: object | None = None
 
 
 class AdvocateService:
@@ -62,24 +69,42 @@ class AdvocateService:
         session_key: AdvocateSessionKey,
         log_text: str | None,
     ) -> bool:
+        update = await self.apply_game_log(session_key, log_text)
+        if update.pending_token is None:
+            return update.published
+
+        try:
+            await self._sleep(BATCH_DEBOUNCE_DELAY)
+            return await self.publish_pending(
+                session_key,
+                update.pending_token,
+            )
+        finally:
+            await self.cancel_pending(session_key, update.pending_token)
+
+    async def apply_game_log(
+        self,
+        session_key: AdvocateSessionKey,
+        log_text: str | None,
+    ) -> AdvocateGameLogUpdate:
         if not log_text:
-            return False
+            return AdvocateGameLogUpdate()
 
         lock = await self._session_lock(session_key)
         async with lock:
             session = await self._get_session(session_key)
             if not session.players:
                 if session_key in self._pending:
-                    return False
+                    return AdvocateGameLogUpdate()
                 fingerprint = _fingerprint(session)
                 if self._last_published.get(session_key) == fingerprint:
-                    return False
+                    return AdvocateGameLogUpdate()
                 await self._publish(
                     session_key,
                     _empty_players_summary(),
                     fingerprint,
                 )
-                return True
+                return AdvocateGameLogUpdate(published=True)
 
             remaining, newly_excluded = filter_players_by_log(
                 session.players,
@@ -87,10 +112,10 @@ class AdvocateService:
             )
             if not newly_excluded:
                 if session_key in self._pending:
-                    return False
+                    return AdvocateGameLogUpdate()
                 fingerprint = _fingerprint(session)
                 if self._last_published.get(session_key) == fingerprint:
-                    return False
+                    return AdvocateGameLogUpdate()
                 await self._publish(
                     session_key,
                     build_advocate_summary(
@@ -99,7 +124,7 @@ class AdvocateService:
                     ),
                     fingerprint,
                 )
-                return True
+                return AdvocateGameLogUpdate(published=True)
 
             updated_session = AdvocateSession(
                 players=remaining,
@@ -108,9 +133,15 @@ class AdvocateService:
             await self._sessions.save_session(session_key, updated_session)
             token = object()
             self._pending[session_key] = token
+            return AdvocateGameLogUpdate(pending_token=token)
 
+    async def publish_pending(
+        self,
+        session_key: AdvocateSessionKey,
+        token: object,
+    ) -> bool:
+        lock = await self._session_lock(session_key)
         try:
-            await self._sleep(BATCH_DEBOUNCE_DELAY)
             async with lock:
                 if self._pending.get(session_key) is not token:
                     return False
@@ -125,9 +156,23 @@ class AdvocateService:
                 )
                 return True
         finally:
-            async with lock:
-                if self._pending.get(session_key) is token:
-                    del self._pending[session_key]
+            await self.cancel_pending(session_key, token)
+
+    async def cancel_pending(
+        self,
+        session_key: AdvocateSessionKey,
+        token: object | None = None,
+    ) -> None:
+        lock = await self._session_lock(session_key)
+        async with lock:
+            if token is None or self._pending.get(session_key) is token:
+                self._pending.pop(session_key, None)
+
+    async def reset_session(self, session_key: AdvocateSessionKey) -> None:
+        lock = await self._session_lock(session_key)
+        async with lock:
+            self._pending.pop(session_key, None)
+            self._last_published.pop(session_key, None)
 
     async def _get_session(
         self,

@@ -448,8 +448,8 @@
     "timing_and_concurrency": {
       "debounce_seconds": 0.8,
       "lock_key_fields": ["bot_id", "chat_id", "user_id", "thread_id"],
-      "lock_scope": "Serialize state read/filter/update and debounce redraw ownership; sleep occurs outside the lock.",
-      "redraw_guard": "After debounce, redraw only if last_processed_msg_id still equals this event's message_id.",
+      "lock_scope": "Serialize state read/filter/update. Debounce waits outside the middleware lock; pending publication renders the latest accumulated session through the protected callback route.",
+      "redraw_guard": "Publish only the current pending generation, and do not redraw for input that leaves the session unchanged.",
       "scenarios": [
         {
           "initial_players": ["Alice", "Bob", "Carol"],
@@ -460,7 +460,7 @@
           "expected_final_players": ["Carol"],
           "expected_excluded": ["Alice", "Bob"],
           "expected_redraws": 1,
-          "reason": "The first sleeping task observes a newer last_processed_msg_id and returns."
+          "reason": "The earlier pending publication is superseded; the latest pending task publishes the accumulated session once."
         },
         {
           "initial_players": ["Alice", "Bob"],
@@ -470,9 +470,8 @@
           ],
           "expected_final_players": ["Bob"],
           "expected_excluded": ["Alice"],
-          "observed_redraws": 2,
-          "reason": "The second event excludes nobody and does not replace last_processed_msg_id; it redraws immediately, then the first event redraws after debounce.",
-          "status": "Confirmed duplicate-redraw edge in source; desired migration behavior needs an explicit decision."
+          "expected_redraws": 1,
+          "reason": "An unchanged event neither replaces the pending generation nor redraws immediately; the pending task publishes the latest session once."
         }
       ]
     },
