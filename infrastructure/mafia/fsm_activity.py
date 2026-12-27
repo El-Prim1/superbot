@@ -3,11 +3,15 @@ import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass
+from typing import Any
 from uuid import uuid4
 
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import BaseStorage, StorageKey
+
+from infrastructure.mafia.lifecycle import MafiaFsmLifecycle
 
 
 logger = logging.getLogger(__name__)
@@ -52,9 +56,20 @@ class MafiaSessionActivityRegistry:
     def snapshot(self) -> tuple[tuple[StorageKey, float], ...]:
         return tuple(self._last_activity.items())
 
-    def remove(self, key: StorageKey) -> None:
+    def remove(
+        self,
+        key: StorageKey,
+        *,
+        session_id: str | None = None,
+    ) -> bool:
+        if (
+            session_id is not None
+            and self._session_ids.get(key) != session_id
+        ):
+            return False
         self._last_activity.pop(key, None)
         self._session_ids.pop(key, None)
+        return True
 
     def session_id(self, key: StorageKey) -> str:
         return self._session_ids.setdefault(key, uuid4().hex)
@@ -101,12 +116,16 @@ class MafiaFsmCleanupWorker:
         *,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        lifecycle: MafiaFsmLifecycle | None = None,
     ) -> None:
         self._storage = storage
         self._activity = activity
         self._clock = clock
         self._sleep = sleep
         self._task: asyncio.Task[None] | None = None
+        self._stop_requested = asyncio.Event()
+        if lifecycle is not None:
+            lifecycle.register_shutdown_callback(self.stop)
 
     @property
     def is_running(self) -> bool:
@@ -137,14 +156,47 @@ class MafiaFsmCleanupWorker:
                         continue
 
                     if not is_mafia_fsm_state(current_state):
-                        self._activity.remove(key)
-                        removed += 1
+                        if self._activity.remove(key, session_id=session_id):
+                            removed += 1
                         continue
 
                     if self._activity.has_in_flight_event(key):
                         continue
-                    await context.clear()
-                    self._activity.remove(key)
+                    current_data = deepcopy(await context.get_data())
+                    if self._activity.has_in_flight_event(key):
+                        continue
+                    last_activity = self._activity.last_activity(key)
+                    if last_activity is None:
+                        continue
+                    if self._clock() - last_activity <= MAFIA_FSM_TTL_SECONDS:
+                        continue
+
+                    try:
+                        await context.clear()
+                    except BaseException as clear_error:
+                        try:
+                            await self._restore_context(
+                                context,
+                                current_state,
+                                current_data,
+                            )
+                        except BaseException as restore_error:
+                            raise BaseExceptionGroup(
+                                "Mafia FSM cleanup and restoration failed",
+                                [clear_error, restore_error],
+                            )
+                        raise
+
+                    if self._activity.has_in_flight_event(key):
+                        await self._restore_context(
+                            context,
+                            current_state,
+                            current_data,
+                        )
+                        continue
+
+                    if not self._activity.remove(key, session_id=session_id):
+                        continue
                     removed += 1
             except Exception:
                 logger.exception(
@@ -153,14 +205,65 @@ class MafiaFsmCleanupWorker:
                 )
         return removed
 
+    @staticmethod
+    async def _restore_context(
+        context: FSMContext,
+        state: str | None,
+        data: dict[str, Any],
+    ) -> None:
+        await context.set_state(state)
+        await context.set_data(data)
+
     async def run(self) -> None:
-        while True:
-            await self._sleep(MAFIA_FSM_CLEANUP_INTERVAL_SECONDS)
-            await self.cleanup_once()
+        while await self._wait_for_next_run():
+            cleanup_task = asyncio.create_task(
+                self.cleanup_once(),
+                name="mafia-fsm-cleanup-once",
+            )
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                await cleanup_task
+                raise
+
+    async def _wait_for_next_run(self) -> bool:
+        sleep_task = asyncio.create_task(
+            self._sleep(MAFIA_FSM_CLEANUP_INTERVAL_SECONDS)
+        )
+        stop_task = asyncio.create_task(self._stop_requested.wait())
+        tasks = (sleep_task, stop_task)
+        try:
+            done, _ = await asyncio.wait(
+                tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task in done:
+                if sleep_task in done:
+                    await sleep_task
+                return False
+            await sleep_task
+            return not self._stop_requested.is_set()
+        finally:
+            pending = [task for task in tasks if not task.done()]
+            for task in pending:
+                task.cancel()
+            results = await asyncio.gather(*pending, return_exceptions=True)
+            failures = [
+                result
+                for result in results
+                if isinstance(result, BaseException)
+                and not isinstance(result, asyncio.CancelledError)
+            ]
+            if failures:
+                raise BaseExceptionGroup(
+                    "Mafia FSM worker interval tasks failed",
+                    failures,
+                )
 
     def start(self) -> None:
         if self._task is not None:
             raise RuntimeError("Mafia FSM cleanup worker has already been started")
+        self._stop_requested.clear()
         self._task = asyncio.create_task(
             self.run(),
             name="mafia-fsm-ttl-cleanup",
@@ -170,11 +273,9 @@ class MafiaFsmCleanupWorker:
         task = self._task
         if task is None:
             return
-        task.cancel()
+        self._stop_requested.set()
         try:
             await task
-        except asyncio.CancelledError:
-            pass
         finally:
             if self._task is task:
                 self._task = None

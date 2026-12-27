@@ -9,7 +9,9 @@ class AdvocateSessionKey:
     bot_id: int
     chat_id: int
     user_id: int
-    thread_id: int | None
+    thread_id: int | None = None
+    business_connection_id: str | None = None
+    destiny: str = "default"
 
 
 @dataclass(frozen=True, slots=True)

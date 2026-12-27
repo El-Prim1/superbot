@@ -17,6 +17,7 @@ from handlers.mafia.ui.keyboards import (
     get_advocate_reset_keyboard,
     get_advocate_start_keyboard,
 )
+from infrastructure.mafia.lifecycle import MafiaFsmLifecycle
 from services.mafia.advocate import (
     BATCH_DEBOUNCE_DELAY,
     AdvocateService,
@@ -38,6 +39,8 @@ def _storage_key(session_key: AdvocateSessionKey) -> StorageKey:
         chat_id=session_key.chat_id,
         user_id=session_key.user_id,
         thread_id=session_key.thread_id,
+        business_connection_id=session_key.business_connection_id,
+        destiny=session_key.destiny,
     )
 
 
@@ -47,6 +50,8 @@ def _session_key(state: FSMContext) -> AdvocateSessionKey:
         chat_id=state.key.chat_id,
         user_id=state.key.user_id,
         thread_id=state.key.thread_id,
+        business_connection_id=state.key.business_connection_id,
+        destiny=state.key.destiny,
     )
 
 
@@ -103,6 +108,7 @@ def create_advocate_router(
     middleware: MafiaFsmMiddleware,
     *,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    lifecycle: MafiaFsmLifecycle | None = None,
 ) -> Router:
     service = AdvocateService(
         _FsmAdvocateSessionPort(storage),
@@ -203,14 +209,27 @@ def create_advocate_router(
                 message=None,
                 data=_INTERNAL_DEBOUNCE_CALLBACK,
             ).as_(bot)
-            await router.propagate_event(
-                "callback_query",
-                callback,
-                bot=bot,
-                state=state,
-                session_key=session_key,
-                pending_token=pending_token,
+            dispatch_task = asyncio.create_task(
+                router.propagate_event(
+                    "callback_query",
+                    callback,
+                    bot=bot,
+                    state=state,
+                    session_key=session_key,
+                    pending_token=pending_token,
+                )
             )
+            try:
+                await asyncio.shield(dispatch_task)
+            except asyncio.CancelledError as cancellation:
+                try:
+                    await dispatch_task
+                except BaseException as dispatch_error:
+                    raise BaseExceptionGroup(
+                        "Advocate debounce cancellation and dispatch failed",
+                        [cancellation, dispatch_error],
+                    )
+                raise
         finally:
             await service.cancel_pending(session_key, pending_token)
 
@@ -275,7 +294,20 @@ def create_advocate_router(
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException) and not isinstance(
+                    result,
+                    asyncio.CancelledError,
+                ):
+                    logger.error(
+                        "Advocate debounce task failed during shutdown",
+                        exc_info=(
+                            type(result),
+                            result,
+                            result.__traceback__,
+                        ),
+                    )
 
     router.message.outer_middleware(middleware)
     router.callback_query.outer_middleware(middleware)
@@ -303,4 +335,6 @@ def create_advocate_router(
         F.text | F.caption,
     )
     router.shutdown.register(shutdown)
+    if lifecycle is not None:
+        lifecycle.register_shutdown_callback(shutdown)
     return router

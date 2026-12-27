@@ -60,15 +60,52 @@ class GatedMemoryStorage(MemoryStorage):
         return await super().get_state(key)
 
 
+class GatedClearMemoryStorage(MemoryStorage):
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate_clear_state = False
+        self.gate_clear_data = False
+        self.clear_started = asyncio.Event()
+        self.allow_clear = asyncio.Event()
+
+    async def set_state(
+        self,
+        key: StorageKey,
+        state: str | None = None,
+    ) -> None:
+        if state is None and self.gate_clear_state:
+            self.gate_clear_state = False
+            self.clear_started.set()
+            await self.allow_clear.wait()
+        await super().set_state(key, state)
+
+    async def set_data(self, key: StorageKey, data: dict) -> None:
+        if not data and self.gate_clear_data:
+            self.gate_clear_data = False
+            self.clear_started.set()
+            await self.allow_clear.wait()
+        await super().set_data(key, data)
+
+
 class ObservedRegistry(MafiaSessionActivityRegistry):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self.event_started = asyncio.Event()
         self.lock_requested = asyncio.Event()
+        self.removed_keys: list[StorageKey] = []
 
     def begin_event(self, key: StorageKey) -> None:
         super().begin_event(key)
         self.event_started.set()
+
+    def remove(
+        self,
+        key: StorageKey,
+        *,
+        session_id: str | None = None,
+    ) -> bool:
+        self.removed_keys.append(key)
+        return super().remove(key, session_id=session_id)
 
     @asynccontextmanager
     async def session_lock(self, key: StorageKey):
@@ -138,6 +175,24 @@ def test_registry_tracks_activity_and_pending_events_per_session():
     registry.remove(first)
     assert registry.last_activity(first) is None
     assert registry.last_activity(second) == clock.now
+
+
+def test_registry_does_not_remove_a_newer_session_generation():
+    clock = FakeClock()
+    registry = MafiaSessionActivityRegistry(clock=clock)
+    key = make_key(28)
+    registry.touch(key)
+    old_session_id = registry.session_id(key)
+
+    registry.remove(key)
+    clock.now += 1
+    registry.touch(key)
+    new_session_id = registry.session_id(key)
+
+    assert new_session_id != old_session_id
+    assert not registry.remove(key, session_id=old_session_id)
+    assert registry.session_id(key) == new_session_id
+    assert registry.last_activity(key) == clock.now
 
 
 @pytest.mark.parametrize(
@@ -416,6 +471,58 @@ async def test_activity_during_cleanup_check_protects_new_mafia_session():
     assert registry.last_activity(key) == clock.now
 
 
+@pytest.mark.parametrize("clear_stage", ["state", "data"])
+@pytest.mark.asyncio
+async def test_event_during_context_clear_restores_session_and_activity(clear_stage):
+    clock = FakeClock()
+    storage = GatedClearMemoryStorage()
+    key = make_key(29)
+    context = await set_fsm(
+        storage,
+        key,
+        "RevealState:waiting_for_number_or_forward",
+        data={"players": ["Alice"], "main_message_id": 17},
+    )
+    registry = ObservedRegistry(clock=clock)
+    registry.touch(key, at=clock.now - MAFIA_FSM_TTL_SECONDS - 1)
+    worker = MafiaFsmCleanupWorker(storage, registry, clock=clock)
+    middleware = MafiaFsmMiddleware(registry, clock=clock)
+    if clear_stage == "state":
+        storage.gate_clear_state = True
+    else:
+        storage.gate_clear_data = True
+
+    cleanup_task = asyncio.create_task(worker.cleanup_once())
+    await storage.clear_started.wait()
+
+    async def start_new_session(event, data):
+        await context.set_state("AdvocateState:active_session")
+        await context.set_data({"players": ["Bob"], "all_excluded": ["Alice"]})
+
+    middleware_task = asyncio.create_task(
+        middleware(
+            start_new_session,
+            types.TelegramObject(),
+            {"state": context},
+        )
+    )
+    await registry.event_started.wait()
+    assert registry.has_in_flight_event(key)
+
+    storage.allow_clear.set()
+    assert await cleanup_task == 0
+    await middleware_task
+
+    assert await context.get_state() == "AdvocateState:active_session"
+    assert await context.get_data() == {
+        "players": ["Bob"],
+        "all_excluded": ["Alice"],
+    }
+    assert registry.last_activity(key) == clock.now
+    assert registry.has_in_flight_event(key) is False
+    assert registry.removed_keys == []
+
+
 @pytest.mark.asyncio
 async def test_cleanup_and_handler_clear_are_serialized_per_session():
     clock = FakeClock()
@@ -513,6 +620,85 @@ async def test_cleanup_error_isolated_to_failed_session(caplog):
         if "Mafia FSM cleanup failed" in record.getMessage()
     )
     assert str(failed_key) not in failure_record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_failed_clear_restores_session_and_cleanup_continues(caplog):
+    class FailingClearStorage(MemoryStorage):
+        async def set_data(self, key: StorageKey, data: dict) -> None:
+            if key == failed_key and not data:
+                raise RuntimeError("controlled clear failure")
+            await super().set_data(key, data)
+
+    clock = FakeClock()
+    failed_key = make_key(30)
+    healthy_key = make_key(31)
+    storage = FailingClearStorage()
+    failed_context = await set_fsm(
+        storage,
+        failed_key,
+        "RevealState:waiting_for_number_or_forward",
+        data={"table_players": {1: "Alice"}},
+    )
+    healthy_context = await set_fsm(
+        storage,
+        healthy_key,
+        "CreateList:table_dump_ready",
+        data={"table_players": {1: "Bob"}},
+    )
+    registry = MafiaSessionActivityRegistry(clock=clock)
+    registry.touch(failed_key, at=clock.now - MAFIA_FSM_TTL_SECONDS - 1)
+    registry.touch(healthy_key, at=clock.now - MAFIA_FSM_TTL_SECONDS - 1)
+    worker = MafiaFsmCleanupWorker(storage, registry, clock=clock)
+
+    assert await worker.cleanup_once() == 1
+
+    assert await failed_context.get_state() == (
+        "RevealState:waiting_for_number_or_forward"
+    )
+    assert await failed_context.get_data() == {"table_players": {1: "Alice"}}
+    assert registry.last_activity(failed_key) is not None
+    assert await healthy_context.get_state() is None
+    assert await healthy_context.get_data() == {}
+    assert registry.last_activity(healthy_key) is None
+    assert "controlled clear failure" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_worker_cancellation_waits_for_active_cleanup_to_finish():
+    clock = FakeClock()
+    key = make_key(32)
+    storage = GatedClearMemoryStorage()
+    context = await set_fsm(
+        storage,
+        key,
+        "AdvocateState:active_session",
+        data={"players": ["Alice"]},
+    )
+    storage.gate_clear_data = True
+    registry = MafiaSessionActivityRegistry(clock=clock)
+    registry.touch(key, at=clock.now - MAFIA_FSM_TTL_SECONDS - 1)
+
+    async def immediate_sleep(delay: float) -> None:
+        return None
+
+    worker = MafiaFsmCleanupWorker(
+        storage,
+        registry,
+        clock=clock,
+        sleep=immediate_sleep,
+    )
+    run_task = asyncio.create_task(worker.run())
+    await storage.clear_started.wait()
+    run_task.cancel()
+    storage.allow_clear.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    assert await context.get_state() is None
+    assert await context.get_data() == {}
+    assert registry.last_activity(key) is None
 
 
 @pytest.mark.asyncio

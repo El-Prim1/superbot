@@ -22,13 +22,21 @@ from aiogram.methods import (
 )
 
 from domain.mafia.advocate import build_advocate_summary
-from handlers.mafia.advocate import create_advocate_router
+from handlers.mafia.advocate import (
+    _FsmAdvocateResponsePort,
+    _FsmAdvocateSessionPort,
+    _session_key,
+    _storage_key,
+    create_advocate_router,
+)
 from handlers.mafia.advocate_states import AdvocateState
 from handlers.mafia.middleware import MafiaFsmMiddleware
 from handlers.mafia.screens import MAIN_MESSAGE_ID_KEY
 from handlers.mafia.ui.navigation import BACK_TEXT, HOME_CALLBACK, HOME_TEXT
 from infrastructure.mafia.fsm_activity import MafiaSessionActivityRegistry
+from infrastructure.mafia.lifecycle import MafiaFsmLifecycle, MafiaFsmStorage
 from services.mafia.advocate import BATCH_DEBOUNCE_DELAY
+from services.mafia.ports import AdvocateSession
 
 
 class RecordingTelegramSession(BaseSession):
@@ -42,6 +50,9 @@ class RecordingTelegramSession(BaseSession):
         self.block_delete = False
         self.delete_entered = asyncio.Event()
         self.delete_release = asyncio.Event()
+        self.block_edit = False
+        self.edit_entered = asyncio.Event()
+        self.edit_release = asyncio.Event()
 
     async def close(self) -> None:
         return None
@@ -83,6 +94,10 @@ class RecordingTelegramSession(BaseSession):
             self.sent_messages.append(message)
             return message
         if isinstance(method, EditMessageText):
+            if self.block_edit:
+                self.block_edit = False
+                self.edit_entered.set()
+                await self.edit_release.wait()
             message = self._make_message(
                 bot,
                 method.chat_id,
@@ -237,6 +252,31 @@ class LockCheckingMemoryStorage(MemoryStorage):
         await super().set_data(key, data)
 
 
+class CloseCheckingMemoryStorage(LockCheckingMemoryStorage):
+    def __init__(self, registry: TaskTrackingRegistry) -> None:
+        super().__init__(registry)
+        self.closed = False
+
+    async def set_state(
+        self,
+        key: StorageKey,
+        state: str | None = None,
+    ) -> None:
+        assert not self.closed
+        await super().set_state(key, state)
+
+    async def set_data(self, key: StorageKey, data: dict) -> None:
+        assert not self.closed
+        await super().set_data(key, data)
+
+    async def close(self) -> None:
+        assert not any(
+            task.get_name() == "mafia-advocate-debounce" and not task.done()
+            for task in asyncio.all_tasks()
+        )
+        self.closed = True
+
+
 @dataclass
 class AppParts:
     dispatcher: Dispatcher
@@ -382,6 +422,168 @@ def _summary_edits(session: RecordingTelegramSession) -> list[EditMessageText]:
         if isinstance(method, EditMessageText)
         and method.text.startswith("❌ <b>")
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thread_id", "business_connection_id", "destiny"),
+    [
+        (None, None, "default"),
+        (17, None, "default"),
+        (None, "business-55", "default"),
+        (None, None, "mafia-custom"),
+    ],
+)
+async def test_advocate_ports_preserve_full_storage_key(
+    thread_id,
+    business_connection_id,
+    destiny,
+):
+    registry = TaskTrackingRegistry()
+    storage = LockCheckingMemoryStorage(registry)
+    session = RecordingTelegramSession()
+    bot = Bot(token="123456789:TEST_TOKEN_12345", session=session)
+    key = StorageKey(
+        bot_id=bot.id,
+        chat_id=55,
+        user_id=55,
+        thread_id=thread_id,
+        business_connection_id=business_connection_id,
+        destiny=destiny,
+    )
+    state = FSMContext(storage, key)
+    await state.set_state(AdvocateState.active_session)
+    await state.update_data(**{MAIN_MESSAGE_ID_KEY: 1})
+    session.seed_message(bot, chat_id=55, message_id=1, text="Main screen")
+    storage.allow_setup_writes = False
+
+    session_key = _session_key(state)
+    assert _storage_key(session_key) == key
+    session_port = _FsmAdvocateSessionPort(storage)
+    response_port = _FsmAdvocateResponsePort(bot, storage)
+
+    async def protected_handler(event, data):
+        assert await session_port.get_session(session_key) is None
+        await session_port.save_session(
+            session_key,
+            AdvocateSession(players=("Alice", "Bob")),
+        )
+        await response_port.publish(
+            session_key,
+            build_advocate_summary(("Alice", "Bob"), ()),
+        )
+
+    try:
+        await MafiaFsmMiddleware(registry)(
+            protected_handler,
+            types.TelegramObject(),
+            {"state": state},
+        )
+        assert registry.snapshot()[0][0] == key
+        assert storage.mutation_tasks
+        assert all(task is not None for task in storage.mutation_tasks)
+        assert (await state.get_data())["players"] == ("Alice", "Bob")
+    finally:
+        await bot.session.close()
+
+
+async def _build_lifecycle_app():
+    registry = TaskTrackingRegistry()
+    storage = CloseCheckingMemoryStorage(registry)
+    lifecycle = MafiaFsmLifecycle()
+    fsm_storage = MafiaFsmStorage(storage, lifecycle)
+    session = RecordingTelegramSession()
+    bot = Bot(token="123456789:TEST_TOKEN_12345", session=session)
+    dispatcher = Dispatcher(storage=fsm_storage)
+    sleep = ControlledSleep()
+    router = create_advocate_router(
+        bot,
+        fsm_storage,
+        MafiaFsmMiddleware(registry),
+        sleep=sleep,
+        lifecycle=lifecycle,
+    )
+    dispatcher.include_router(router)
+
+    key = StorageKey(bot_id=bot.id, chat_id=55, user_id=55)
+    await FSMContext(fsm_storage, key).update_data(**{MAIN_MESSAGE_ID_KEY: 1})
+    session.seed_message(bot, chat_id=55, message_id=1, text="Main screen")
+    storage.allow_setup_writes = False
+
+    return (
+        AppParts(
+            dispatcher=dispatcher,
+            bot=bot,
+            router=router,
+            session=session,
+            storage=storage,
+            registry=registry,
+            sleep=sleep,
+            key=key,
+        ),
+        fsm_storage,
+        lifecycle,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pending_debounce_is_awaited_before_fsm_storage_closes():
+    app, fsm_storage, _lifecycle = await _build_lifecycle_app()
+    try:
+        await _start_advocate(app)
+        await _submit_players(app, "1. Alice\n2. Bob")
+        await _feed_message(app, _source_message(3, app.bot, text="Alice"), 3)
+        await app.sleep.wait_for_calls(1)
+
+        await fsm_storage.close()
+
+        assert app.sleep._releases[0].cancelled()
+        assert app.storage.closed
+        assert not any(
+            task.get_name() == "mafia-advocate-debounce" and not task.done()
+            for task in asyncio.all_tasks()
+        )
+    finally:
+        await app.router.emit_shutdown(bot=app.bot)
+        await app.bot.session.close()
+
+
+@pytest.mark.asyncio
+async def test_active_debounce_publication_finishes_before_fsm_storage_closes():
+    app, fsm_storage, lifecycle = await _build_lifecycle_app()
+    shutdown_callback_started = asyncio.Event()
+
+    async def mark_shutdown_started() -> None:
+        shutdown_callback_started.set()
+
+    lifecycle.register_shutdown_callback(mark_shutdown_started)
+    try:
+        await _start_advocate(app)
+        await _submit_players(app, "1. Alice\n2. Bob")
+        app.session.block_edit = True
+        await _feed_message(app, _source_message(3, app.bot, text="Alice"), 3)
+        await app.sleep.wait_for_calls(1)
+        app.sleep.release(0)
+        await app.session.edit_entered.wait()
+
+        close_task = asyncio.create_task(fsm_storage.close())
+        await shutdown_callback_started.wait()
+        assert not app.storage.closed
+        assert not close_task.done()
+
+        app.session.edit_release.set()
+        await close_task
+
+        assert app.storage.closed
+        assert not any(
+            task.get_name() == "mafia-advocate-debounce" and not task.done()
+            for task in asyncio.all_tasks()
+        )
+        assert app.registry.last_activity(app.key) is not None
+    finally:
+        app.session.edit_release.set()
+        await app.router.emit_shutdown(bot=app.bot)
+        await app.bot.session.close()
 
 
 @pytest.mark.asyncio

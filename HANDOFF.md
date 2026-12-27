@@ -153,27 +153,37 @@ Progress is verified against source files, migrations, Git history and available
 - Stage 3.1 records the source behavior contract in `tests/fixtures/mafia_behavior_contract.json`.
 - Stage 3.2 migrates Reveal, Lists and Advocate domain logic and application services into `domain/mafia/` and `services/mafia/`. Approved parser invariant: a regex-matched dump with no valid players returns `invalid_dump` and never enters an empty workflow; this supersedes the source-observed `31. over` zero-player success.
 - Stage 3.3 adds isolated Mafia UI components under `handlers/mafia/ui/`; it does not add user handlers or a router.
-- Stage 3.4 adds a public-API-only FSM activity registry, per-session operation serialization, Mafia middleware and a 24-hour TTL worker. The middleware and worker share one registry; the middleware must be installed as outer middleware on all Mafia FSM routes for race protection to apply. aiogram exposes no atomic compare-and-clear; direct FSM writes outside that middleware are not covered and must not be introduced. No router, handlers, main.py wiring, worker startup or user entry points are added at this stage.
+- Stage 3.4 adds a public-API-only FSM activity registry, per-session operation serialization, Mafia middleware and a 24-hour TTL worker. The middleware and worker share one registry; the middleware must be installed as outer middleware on all Mafia FSM routes for race protection to apply. The TTL worker is the approved maintenance exception that directly calls `FSMContext.clear()` while holding the shared session lock; no other direct FSM writes outside middleware may be introduced.
 - Stage 3.5 adds isolated Reveal handler and FSM modules. Its router factory remains unregistered; its FSM mutations must be covered by the Stage 3.4 outer middleware.
 - Stage 3.6 adds isolated Lists handler and FSM modules. Lists uses the `CreateList` state group recognized by the Stage 3.4 registry, and every FSM mutation must pass through that outer middleware. Empty player-dump results remain `invalid_dump` and cannot enter `table_dump_ready`.
 - Stage 3.7 adds an isolated Advocate router and `AdvocateState` workflow for initial numbered lists, text/caption game logs, accumulated exclusions, result rendering and reset. It reuses the Stage 3.2 service/domain and Stage 3.3 UI; it is not registered in `main.py`.
-- `create_advocate_router` requires and installs a `MafiaFsmMiddleware` instance on its message and callback observers. Debounce tasks only wait 0.8 seconds, then dispatch an internal callback through aiogram 3.30.0 `Router.propagate_event`; FSM access and screen updates therefore run under that same middleware and activity registry. Pending tasks are cancelled on router shutdown.
+- `create_advocate_router` requires and installs a `MafiaFsmMiddleware` instance on its message and callback observers. Debounce tasks only wait 0.8 seconds, then dispatch an internal callback through aiogram 3.30.0 `Router.propagate_event`; FSM access and screen updates therefore run under that same middleware and activity registry. Pending tasks are cancelled and awaited on router shutdown and may register with the shared Mafia FSM lifecycle.
 - Advocate service update and publish phases are separated. New state changes supersede stale pending generations; unchanged events do not cause duplicate redraws; the final result uses the latest FSM session and accumulated exclusions. The corresponding duplicate-redraw behavior is reflected in the contract fixture.
 - Stage 3.7 local verification: unit suite `229 passed`; `python -m compileall -q .`, `git diff --check`, and Mafia Domain/Services import-boundary checks passed. The Advocate handler test file passed three consecutive runs.
 - The latest Stage 3.3 commit is `1bf3135781590cea694f9b2cffa472328e106f15`; Stage 3.4 changes are recorded separately in Git history.
 
 ## 4. Current state and exact next task
 
-### Repository state after Stage 3.7
+### Repository state after Stage 3.8 Step 2
 
 - Branch: `main`.
 - Remote named `master` points to `https://github.com/El-Prim1/superbot.git`; verify the current tracking SHA and worktree before starting another task.
 - Reveal, Lists and Advocate have isolated router factories under `handlers/mafia/`; none is registered in `main.py`. No Mafia entry points or module switch have been added.
 - For Stage 3.8, construct one `MafiaFsmMiddleware` with the same activity registry used by the TTL worker, pass that exact instance to Advocate, and install it once on Reveal and Lists event observers. Do not also install it on a common parent router: the middleware lock is not reentrant, and Advocate's deferred event routes directly through its child router.
 
-### Next task: Await explicit approval before Stage 3.8
+### Stage 3.8 Step 2 — FSM concurrency and lifecycle fixes
 
-Stage 3.7 is complete. Do not begin Stage 3.8 until the user explicitly approves it.
+- `MafiaSessionActivityRegistry.remove()` can conditionally remove an activity entry by captured session ID. The TTL worker snapshots FSM state/data before clearing; if an event is reserved while `FSMContext.clear()` is awaiting storage, it restores that snapshot and retains activity rather than deleting the session. A failed partial clear is also restored before cleanup continues to other keys.
+- Worker shutdown is graceful: it stops the interval wait, allows an active cleanup operation to finish, and awaits it. Direct task cancellation is shielded until the current cleanup has completed.
+- `MafiaFsmLifecycle` runs all registered stop callbacks and awaits them before `MafiaFsmStorage.close()` delegates to the underlying aiogram `BaseStorage.close()`. Advocate debounce shutdown and the TTL worker can register with the same lifecycle. The lifecycle adapter is not wired into `main.py` in this step.
+- `AdvocateSessionKey` preserves every aiogram 3.30.0 `StorageKey` field: bot, chat, user, thread, business connection, and destiny.
+- A repository-wide source search found production FSM writes only in Mafia handlers, Mafia screen helpers, and the approved TTL maintenance worker; no other feature writes data to the same FSM keys. Full TTL `clear()` therefore remains within the approved data scope.
+- Local Step 3.8 Step 2 verification: target Mafia FSM/lifecycle/Advocate tests `46 passed`; full unit suite `243 passed`; `python -m compileall -q .`, `git diff --check`, and Mafia Domain/Services import-boundary checks passed. Local PostgreSQL was unavailable because `SUPABASE_TEST_DSN` is unset; CI integration remains required.
+- Step 3.8 Step 2 is complete. Do not begin Step 3 until the user explicitly approves it.
+
+### Next task: Await explicit approval before Stage 3.8 Step 3
+
+Do not connect Mafia routers, lifecycle or TTL worker to production `main.py` until the user approves Step 3.
 
 ## 5. Development workflow and Git/CI
 
@@ -194,7 +204,7 @@ Stage 3.7 is complete. Do not begin Stage 3.8 until the user explicitly approves
 1. Read this file and `AGENT_RULES.md`.
 2. Verify branch, HEAD, working tree and current CI/source state; the values above describe the handoff creation point and may have changed.
 3. Inspect only the components directly required by the next user-approved stage; do not repeat completed audits.
-4. Wait for the user's explicit approval before beginning Stage 3.8.
+4. Wait for the user's explicit approval before beginning Stage 3.8 Step 3.
 5. Preserve the shared middleware/registry wiring described above; do not attach the same non-reentrant middleware twice in a route path.
 6. Preserve the architecture and constraints documented above; do not reopen completed decisions without concrete evidence of a defect.
 
