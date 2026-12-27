@@ -17,6 +17,8 @@ from infrastructure.db.repositories import (
     get_user_count,
     set_user_mode,
     get_user_mode,
+    get_active_module,
+    set_active_module,
     set_global_mute,
     get_global_mute,
     clear_global_mute,
@@ -53,6 +55,56 @@ from infrastructure.db.repositories import (
     migrate_chat_id,
 )
 from tests.integration.test_schema import clean_db, pg_pool  # noqa: F401
+
+
+async def test_active_module_defaults_to_zovbot(clean_db):
+    assert await get_active_module(clean_db, user_id=71001) == "zovbot"
+
+
+async def test_active_module_can_be_saved_for_both_modules(clean_db):
+    await set_active_module(clean_db, user_id=71002, active_module="mafia")
+    assert await get_active_module(clean_db, user_id=71002) == "mafia"
+
+    await set_active_module(clean_db, user_id=71003, active_module="zovbot")
+    assert await get_active_module(clean_db, user_id=71003) == "zovbot"
+
+
+async def test_active_module_upsert_updates_and_is_idempotent(clean_db):
+    user_id = 71004
+    await set_active_module(clean_db, user_id, "mafia")
+    await set_active_module(clean_db, user_id, "mafia")
+    assert await get_active_module(clean_db, user_id) == "mafia"
+
+    await set_active_module(clean_db, user_id, "zovbot")
+    assert await get_active_module(clean_db, user_id) == "zovbot"
+    assert await clean_db.fetchval(
+        "SELECT count(*) FROM user_module_preferences WHERE user_id = $1",
+        user_id,
+    ) == 1
+
+
+async def test_active_module_preferences_are_independent_per_user(clean_db):
+    await set_active_module(clean_db, 71005, "mafia")
+    await set_active_module(clean_db, 71006, "zovbot")
+
+    assert await get_active_module(clean_db, 71005) == "mafia"
+    assert await get_active_module(clean_db, 71006) == "zovbot"
+
+
+async def test_concurrent_active_module_upserts_keep_one_valid_preference(clean_db):
+    user_id = 71007
+    await asyncio.gather(
+        *(
+            set_active_module(clean_db, user_id, module)
+            for module in ("mafia", "zovbot") * 10
+        )
+    )
+
+    assert await get_active_module(clean_db, user_id) in {"zovbot", "mafia"}
+    assert await clean_db.fetchval(
+        "SELECT count(*) FROM user_module_preferences WHERE user_id = $1",
+        user_id,
+    ) == 1
 
 
 async def test_ensure_group_is_idempotent(clean_db):

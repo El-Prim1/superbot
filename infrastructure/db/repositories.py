@@ -294,6 +294,37 @@ async def get_user_mode(
     return mode if mode is not None else "both"
 
 
+async def get_active_module(pool: asyncpg.Pool, user_id: int) -> str:
+    async with pool.acquire() as conn:
+        active_module = await conn.fetchval(
+            """
+            SELECT active_module
+            FROM user_module_preferences
+            WHERE user_id = $1
+            """,
+            user_id,
+        )
+    return active_module if active_module is not None else "zovbot"
+
+
+async def set_active_module(
+    pool: asyncpg.Pool,
+    user_id: int,
+    active_module: str,
+) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO user_module_preferences (user_id, active_module)
+            VALUES ($1, $2)
+            ON CONFLICT (user_id) DO UPDATE
+            SET active_module = EXCLUDED.active_module
+            """,
+            user_id,
+            active_module,
+        )
+
+
 async def set_global_mute(
     pool: asyncpg.Pool,
     user_id: int,

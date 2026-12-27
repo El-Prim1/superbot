@@ -30,6 +30,7 @@ EXPECTED_TABLES = {
     "convene_state",
     "global_mute_pins",
     "global_mute_unpin_operations",
+    "user_module_preferences",
     "schema_migrations",
 }
 
@@ -81,6 +82,10 @@ EXPECTED_COLUMNS = {
         "last_error": "text",
         "failed_at": "bigint",
     },
+    "user_module_preferences": {
+        "user_id": "bigint",
+        "active_module": "text",
+    },
     "schema_migrations": {"version": "character varying"},
 }
 
@@ -94,6 +99,7 @@ PRIMARY_KEYS = {
     "convene_state": ["chat_id"],
     "global_mute_pins": ["user_id"],
     "global_mute_unpin_operations": ["operation_id"],
+    "user_module_preferences": ["user_id"],
     "schema_migrations": ["version"],
 }
 
@@ -246,6 +252,29 @@ class TestSchemaCreation:
             found = any("mode" in r["pg_get_constraintdef"] for r in rows)
             assert found, "users.mode CHECK constraint missing"
 
+    async def test_module_preference_check_constraint(self, clean_db):
+        async with clean_db.acquire() as conn:
+            with pytest.raises(asyncpg.CheckViolationError):
+                await conn.execute(
+                    """
+                    INSERT INTO user_module_preferences (user_id, active_module)
+                    VALUES (42, 'unknown')
+                    """
+                )
+
+    async def test_module_preference_active_module_is_not_nullable(self, clean_db):
+        async with clean_db.acquire() as conn:
+            is_nullable = await conn.fetchval(
+                """
+                SELECT is_nullable
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'user_module_preferences'
+                  AND column_name = 'active_module'
+                """
+            )
+        assert is_nullable == "NO"
+
     async def test_convene_group_foreign_keys(self, clean_db):
         async with clean_db.acquire() as conn:
             rows = await conn.fetch(
@@ -269,6 +298,45 @@ class TestSchemaCreation:
 
 
 class TestMigrations:
+    async def test_user_module_preferences_migration_applies_to_existing_schema(
+        self, pg_pool
+    ):
+        migration_dir = (
+            Path(__file__).parents[2] / "infrastructure" / "db" / "migrations"
+        )
+        async with pg_pool.acquire() as conn:
+            await conn.execute(
+                "CREATE TABLE schema_migrations (version VARCHAR(64) PRIMARY KEY)"
+            )
+            for migration_file in sorted(migration_dir.glob("*.sql")):
+                if migration_file.stem == "006_user_module_preferences":
+                    break
+                await conn.execute(migration_file.read_text(encoding="utf-8"))
+                await conn.execute(
+                    "INSERT INTO schema_migrations (version) VALUES ($1)",
+                    migration_file.stem,
+                )
+
+        await run_migrations(pg_pool)
+        async with pg_pool.acquire() as conn:
+            assert await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = 'public'
+                      AND table_name = 'user_module_preferences'
+                )
+                """
+            )
+            assert await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM schema_migrations
+                    WHERE version = '006_user_module_preferences'
+                )
+                """
+            )
+
     async def test_pin_operation_migration_backfills_legacy_rows(self, pg_pool):
         async with pg_pool.acquire() as conn:
             await conn.execute(
