@@ -151,7 +151,7 @@ Progress is verified against source files, migrations, Git history and available
 ### Stage 3.1–3.4 — Mafia Assistant migration foundations
 
 - Stage 3.1 records the source behavior contract in `tests/fixtures/mafia_behavior_contract.json`.
-- Stage 3.2 migrates Reveal, Lists and Advocate domain logic and application services into `domain/mafia/` and `services/mafia/`.
+- Stage 3.2 migrates Reveal, Lists and Advocate domain logic and application services into `domain/mafia/` and `services/mafia/`. Approved parser invariant: a regex-matched dump with no valid players returns `invalid_dump` and never enters an empty workflow; this supersedes the source-observed `31. over` zero-player success.
 - Stage 3.3 adds isolated Mafia UI components under `handlers/mafia/ui/`; it does not add user handlers or a router.
 - Stage 3.4 adds a public-API-only FSM activity registry, per-session operation serialization, Mafia middleware and a 24-hour TTL worker. The middleware and worker share one registry; the middleware must be installed as outer middleware on all Mafia FSM routes for race protection to apply. aiogram exposes no atomic compare-and-clear; direct FSM writes outside that middleware are not covered and must not be introduced. No router, handlers, main.py wiring, worker startup or user entry points are added at this stage.
 - The latest Stage 3.3 commit is `1bf3135781590cea694f9b2cffa472328e106f15`; Stage 3.4 changes are recorded separately in Git history.

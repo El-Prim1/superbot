@@ -146,7 +146,7 @@
         "input": "31. over",
         "handler_parser_expected": {},
         "unused_reveal_parser_expected": {},
-        "handler_effect": "The regex matches, so the handler shows a success screen with a count of zero and an empty 1–30 keyboard."
+        "handler_effect": "Stage 3.2 migration rule: because parsing yields no valid players, return invalid_dump; do not show a zero-player success screen or advance the workflow."
       },
       {
         "input": "players: 4. Alice",
@@ -364,7 +364,7 @@
       {
         "input": "31. over",
         "expected": {},
-        "handler_effect": "The regex matches, so the handler enters table_dump_ready with an empty table."
+        "handler_effect": "Stage 3.2 migration rule: because parsing yields no valid players, return invalid_dump; do not enter table_dump_ready with an empty table."
       },
       {
         "input": "players: 4. Alice",
@@ -634,7 +634,8 @@
       "issue": "Invalid-but-regex-matching player dumps still enter the manual state.",
       "source": "handlers/reveal.py:process_table_dump; handlers/lists.py:forwarded_message_or_text; utils/table_dump.py:parse_table_dump.",
       "example": "31. over matches DUMP_PATTERN, parses to an empty map, and transitions Lists to table_dump_ready / Reveal shows a zero-player success screen.",
-      "status": "Observed behavior; whether to preserve or correct should be decided during migration, not silently in this contract."
+      "migration_contract": "The explicit Stage 3.2 decision supersedes this source behavior: when parsing yields no valid players, return invalid_dump and do not enter an empty workflow.",
+      "status": "Source behavior is documented; migration behavior was resolved by the Stage 3.2 approval."
     },
     {
       "issue": "Template-selection deletes unchosen messages with a broad silent exception handler.",
