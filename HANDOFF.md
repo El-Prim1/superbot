@@ -154,19 +154,22 @@ Progress is verified against source files, migrations, Git history and available
 - Stage 3.2 migrates Reveal, Lists and Advocate domain logic and application services into `domain/mafia/` and `services/mafia/`. Approved parser invariant: a regex-matched dump with no valid players returns `invalid_dump` and never enters an empty workflow; this supersedes the source-observed `31. over` zero-player success.
 - Stage 3.3 adds isolated Mafia UI components under `handlers/mafia/ui/`; it does not add user handlers or a router.
 - Stage 3.4 adds a public-API-only FSM activity registry, per-session operation serialization, Mafia middleware and a 24-hour TTL worker. The middleware and worker share one registry; the middleware must be installed as outer middleware on all Mafia FSM routes for race protection to apply. aiogram exposes no atomic compare-and-clear; direct FSM writes outside that middleware are not covered and must not be introduced. No router, handlers, main.py wiring, worker startup or user entry points are added at this stage.
+- Stage 3.5 adds isolated Reveal handler and FSM modules. Its router factory remains unregistered; its FSM mutations must be covered by the Stage 3.4 outer middleware.
+- Stage 3.6 adds isolated Lists handler and FSM modules. Lists uses the `CreateList` state group recognized by the Stage 3.4 registry, and every FSM mutation must pass through that outer middleware. Empty player-dump results remain `invalid_dump` and cannot enter `table_dump_ready`.
 - The latest Stage 3.3 commit is `1bf3135781590cea694f9b2cffa472328e106f15`; Stage 3.4 changes are recorded separately in Git history.
 
 ## 4. Current state and exact next task
 
-### Repository state after Stage 3.4
+### Repository state after Stage 3.6
 
 - Branch: `main`.
 - Remote named `master` points to `https://github.com/El-Prim1/superbot.git`; verify the current tracking SHA and worktree before starting another task.
-- Stage 3.4 adds infrastructure only. No Mafia router, handlers, main.py registration or user entry points are present.
+- Reveal and Lists have isolated router factories under `handlers/mafia/`; neither is registered in `main.py`. Stage 3.8 must attach the same Stage 3.4 activity registry to outer middleware for every Mafia FSM route and the TTL worker.
+- No Advocate handlers or Mafia user entry points have been added.
 
-### Next task: Await explicit approval before the next Mafia stage
+### Next task: Await explicit approval before Stage 3.7
 
-Stage 3.4 is complete. Do not begin a subsequent Mafia stage until the user explicitly approves it.
+Stage 3.6 is complete. Do not begin the next Mafia stage until the user explicitly approves it.
 
 ## 5. Development workflow and Git/CI
 
@@ -187,7 +190,7 @@ Stage 3.4 is complete. Do not begin a subsequent Mafia stage until the user expl
 1. Read this file and `AGENT_RULES.md`.
 2. Verify branch, HEAD, working tree and current CI/source state; the values above describe the handoff creation point and may have changed.
 3. Inspect only the components directly required by the next user-approved stage; do not repeat completed audits.
-4. Wait for the user's explicit approval before beginning the next Mafia stage.
+4. Wait for the user's explicit approval before beginning Stage 3.7.
 5. Preserve the architecture and constraints documented above; do not reopen completed decisions without concrete evidence of a defect.
 
 ## Information not verified
