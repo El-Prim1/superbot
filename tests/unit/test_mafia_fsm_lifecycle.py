@@ -300,10 +300,13 @@ async def test_shutdown_failure_is_surfaced_and_close_can_be_retried():
     lifecycle = MafiaFsmLifecycle()
     storage = MafiaFsmStorage(raw_storage, lifecycle)
     release_callback = asyncio.Event()
+    ok_callback_calls = 0
+    fail = {"active": True}
 
     async def failing_callback() -> None:
         await release_callback.wait()
-        raise RuntimeError("controlled callback failure")
+        if fail["active"]:
+            raise RuntimeError("controlled callback failure")
 
     lifecycle.register_shutdown_callback(failing_callback)
 
@@ -319,13 +322,21 @@ async def test_shutdown_failure_is_surfaced_and_close_can_be_retried():
     assert raw_storage.close_calls == 1
     assert raw_storage.closed
 
+    fail["active"] = False
+
     async def ok_callback() -> None:
-        return None
+        nonlocal ok_callback_calls
+        ok_callback_calls += 1
 
     lifecycle.register_shutdown_callback(ok_callback)
     await storage.close()
 
-    assert raw_storage.close_calls == 2
+    assert ok_callback_calls == 1
+    assert raw_storage.close_calls == 1
+
+    await storage.close()
+    assert raw_storage.close_calls == 1
+    assert ok_callback_calls == 1
 
 
 @pytest.mark.asyncio

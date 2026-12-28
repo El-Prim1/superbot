@@ -101,6 +101,7 @@ class MafiaFsmStorage(BaseStorage):
         self._lifecycle = lifecycle
         self._close_lock = asyncio.Lock()
         self._closed = False
+        self._storage_closed = False
 
     async def close(self) -> None:
         async with self._close_lock:
@@ -113,22 +114,22 @@ class MafiaFsmStorage(BaseStorage):
             except BaseException as error:
                 errors.append(error)
 
-            storage_closed = False
-            try:
-                await self._storage.close()
-                storage_closed = True
-            except BaseException as error:
-                errors.append(error)
-            finally:
-                self._closed = storage_closed
+            if not self._storage_closed:
+                try:
+                    await self._storage.close()
+                    self._storage_closed = True
+                except BaseException as error:
+                    errors.append(error)
 
-            if len(errors) == 1:
-                raise errors[0]
             if errors:
+                if len(errors) == 1:
+                    raise errors[0]
                 raise BaseExceptionGroup(
                     "Mafia FSM lifecycle and storage shutdown failed",
                     errors,
                 )
+
+            self._closed = True
 
     async def get_state(self, key: StorageKey) -> str | None:
         return await self._storage.get_state(key)
