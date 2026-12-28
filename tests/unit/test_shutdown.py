@@ -55,7 +55,7 @@ async def test_application_wires_routers_and_shuts_down_in_dependency_order(monk
     async def fake_migrations(pool):
         lifecycle.append("migrations")
 
-    async def fake_start_polling(self, bot):
+    async def fake_start_polling(self, bot, **kwargs):
         created_dispatchers.append(self)
         lifecycle.append("polling-start")
         await stop_polling.wait()
@@ -88,9 +88,12 @@ async def test_application_wires_routers_and_shuts_down_in_dependency_order(monk
     await asyncio.wait_for(main_task, timeout=5)
 
     assert len(created_dispatchers) == 1
-    assert [router.name for router in created_dispatchers[0].sub_routers] == [
+    assert [router.name for router in created_dispatchers[0].sub_routers] == ["system"]
+    system_router = created_dispatchers[0].sub_routers[0]
+    assert [router.name for router in system_router.sub_routers] == [
         "group",
-        "private",
+        "zovbot-private-gate",
+        "mafia-gate",
     ]
     assert lifecycle.index("scheduler-stop") < lifecycle.index("bot-stop")
     assert lifecycle.index("bot-stop") < lifecycle.index("pool-stop")

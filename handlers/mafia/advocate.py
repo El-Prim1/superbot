@@ -149,7 +149,6 @@ def create_advocate_router(
         sleep=sleep,
     )
     router = Router(name="mafia-advocate")
-    pending_tasks: set[asyncio.Task[None]] = set()
 
     async def start_advocate(
         callback: types.CallbackQuery,
@@ -246,19 +245,44 @@ def create_advocate_router(
             try:
                 await asyncio.shield(dispatch_task)
             except asyncio.CancelledError as cancellation:
+                if dispatch_task.done():
+                    if dispatch_task.cancelled():
+                        raise BaseExceptionGroup(
+                            "Advocate debounce cancellation and dispatch failed",
+                            [cancellation],
+                        ) from None
+                    dispatch_error = dispatch_task.exception()
+                    if dispatch_error is not None:
+                        raise BaseExceptionGroup(
+                            "Advocate debounce cancellation and dispatch failed",
+                            [cancellation, dispatch_error],
+                        ) from None
+                    raise
                 try:
-                    await dispatch_task
-                except BaseException as dispatch_error:
-                    raise BaseExceptionGroup(
-                        "Advocate debounce cancellation and dispatch failed",
-                        [cancellation, dispatch_error],
+                    await asyncio.wait_for(
+                        asyncio.shield(dispatch_task),
+                        timeout=None,
                     )
-                raise
+                except asyncio.CancelledError:
+                    if dispatch_task.done():
+                        if dispatch_task.cancelled():
+                            raise BaseExceptionGroup(
+                                "Advocate debounce cancellation and dispatch failed",
+                                [cancellation],
+                            ) from None
+                        dispatch_error = dispatch_task.exception()
+                        if dispatch_error is not None:
+                            raise BaseExceptionGroup(
+                                "Advocate debounce cancellation and dispatch failed",
+                                [cancellation, dispatch_error],
+                            ) from None
+                        raise
+                    await dispatch_task
+                    raise
         finally:
             await service.cancel_pending(session_key, pending_token)
 
     def log_task_failure(task: asyncio.Task[None]) -> None:
-        pending_tasks.discard(task)
         if task.cancelled():
             return
         error = task.exception()
@@ -285,7 +309,7 @@ def create_advocate_router(
             run_debounce(state, session_key, update.pending_token),
             name="mafia-advocate-debounce",
         )
-        pending_tasks.add(task)
+        lifecycle.track_task(task)
         task.add_done_callback(log_task_failure)
 
     async def reset_advocate(
@@ -313,26 +337,6 @@ def create_advocate_router(
         )
         await callback.answer()
 
-    async def shutdown() -> None:
-        tasks = tuple(pending_tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for result in results:
-                if isinstance(result, BaseException) and not isinstance(
-                    result,
-                    asyncio.CancelledError,
-                ):
-                    logger.error(
-                        "Advocate debounce task failed during shutdown",
-                        exc_info=(
-                            type(result),
-                            result,
-                            result.__traceback__,
-                        ),
-                    )
-
     router.callback_query.register(
         start_advocate,
         F.data == "advocate_help",
@@ -356,5 +360,4 @@ def create_advocate_router(
         AdvocateState.active_session,
         F.text | F.caption,
     )
-    lifecycle.register_shutdown_callback(shutdown)
     return router

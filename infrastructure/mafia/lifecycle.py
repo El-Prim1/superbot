@@ -7,6 +7,7 @@ from aiogram.fsm.state import State
 
 
 ShutdownCallback = Callable[[], Awaitable[None]]
+BackgroundTask = asyncio.Task[None]
 
 
 class MafiaFsmLifecycle:
@@ -14,17 +15,33 @@ class MafiaFsmLifecycle:
 
     def __init__(self) -> None:
         self._callbacks: list[ShutdownCallback] = []
+        self._tasks: set[BackgroundTask] = set()
         self._shutdown_task: asyncio.Task[None] | None = None
+        self._shutdown_started = asyncio.Event()
 
     def register_shutdown_callback(self, callback: ShutdownCallback) -> None:
         if self._shutdown_task is not None:
             raise RuntimeError("Mafia FSM lifecycle shutdown has already started")
         self._callbacks.append(callback)
 
+    def track_task(self, task: BackgroundTask) -> BackgroundTask:
+        if self._shutdown_started.is_set():
+            raise RuntimeError(
+                "Mafia FSM lifecycle shutdown has already started; "
+                "refusing to track a new background task"
+            )
+        self._tasks.add(task)
+        task.add_done_callback(self._forget_task)
+        return task
+
+    def _forget_task(self, task: BackgroundTask) -> None:
+        self._tasks.discard(task)
+
     async def shutdown(self) -> None:
         if self._shutdown_task is None:
+            self._shutdown_started.set()
             self._shutdown_task = asyncio.create_task(
-                self._run_shutdown_callbacks(),
+                self._run_shutdown(),
                 name="mafia-fsm-lifecycle-shutdown",
             )
         try:
@@ -32,15 +49,31 @@ class MafiaFsmLifecycle:
         except asyncio.CancelledError:
             await self._shutdown_task
             raise
+        except BaseException:
+            self._shutdown_task = None
+            self._shutdown_started.clear()
+            raise
 
-    async def _run_shutdown_callbacks(self) -> None:
+    async def _run_shutdown(self) -> None:
         async def invoke(callback: ShutdownCallback) -> None:
             await callback()
+
+        pending = list(self._tasks)
+        for task in pending:
+            task.cancel()
 
         tasks = [
             asyncio.create_task(invoke(callback))
             for callback in self._callbacks
         ]
+        if pending:
+            tasks.append(
+                asyncio.create_task(
+                    _wait_tasks(pending),
+                    name="mafia-fsm-lifecycle-background-tasks",
+                )
+            )
+
         results = await asyncio.gather(*tasks, return_exceptions=True)
         failures = [
             result for result in results if isinstance(result, BaseException)
@@ -50,6 +83,10 @@ class MafiaFsmLifecycle:
                 "Mafia FSM background shutdown failed",
                 failures,
             )
+
+
+async def _wait_tasks(tasks: list[BackgroundTask]) -> None:
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class MafiaFsmStorage(BaseStorage):
