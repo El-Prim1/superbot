@@ -16,7 +16,7 @@ from infrastructure.mafia.lifecycle import MafiaFsmLifecycle
 
 logger = logging.getLogger(__name__)
 
-MAFIA_FSM_TTL_SECONDS = 24 * 60 * 60
+MAFIA_FSM_TTL_SECONDS = 20 * 60
 MAFIA_FSM_CLEANUP_INTERVAL_SECONDS = 60
 MAFIA_FSM_STATE_GROUPS = frozenset(
     {"RevealState", "CreateList", "AdvocateState"}

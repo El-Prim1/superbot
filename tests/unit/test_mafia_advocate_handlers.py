@@ -12,8 +12,9 @@ from aiogram import Bot, Dispatcher, Router, types
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.storage.base import StorageKey
+from aiogram.fsm.storage.base import BaseStorage, StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.strategy import FSMStrategy
 from aiogram.methods import (
     AnswerCallbackQuery,
     DeleteMessage,
@@ -25,18 +26,23 @@ from domain.mafia.advocate import build_advocate_summary
 from handlers.mafia.advocate import (
     _FsmAdvocateResponsePort,
     _FsmAdvocateSessionPort,
+    _internal_debounce_update,
     _session_key,
     _storage_key,
-    create_advocate_router,
 )
 from handlers.mafia.advocate_states import AdvocateState
 from handlers.mafia.middleware import MafiaFsmMiddleware
+from handlers.mafia.router import create_mafia_root_router
 from handlers.mafia.screens import MAIN_MESSAGE_ID_KEY
 from handlers.mafia.ui.navigation import BACK_TEXT, HOME_CALLBACK, HOME_TEXT
+from handlers.module_routing import ModuleRoutingSnapshotMiddleware
+from handlers.system import create_system_router
+from handlers.routing_context import ADVOCATE_INTERNAL_MARKER_KEY
 from infrastructure.mafia.fsm_activity import MafiaSessionActivityRegistry
 from infrastructure.mafia.lifecycle import MafiaFsmLifecycle, MafiaFsmStorage
 from services.mafia.advocate import BATCH_DEBOUNCE_DELAY
 from services.mafia.ports import AdvocateSession
+from services.module_preferences.service import UserModulePreferenceService
 
 
 class RecordingTelegramSession(BaseSession):
@@ -287,6 +293,95 @@ class AppParts:
     registry: TaskTrackingRegistry
     sleep: ControlledSleep
     key: StorageKey
+    lifecycle: MafiaFsmLifecycle
+    middleware: "RecordingMafiaFsmMiddleware"
+    preferences: UserModulePreferenceService
+    preference_repository: "MutablePreferenceRepository"
+    internal_marker: object
+    zov_callbacks: list[str | None]
+
+
+class MutablePreferenceRepository:
+    def __init__(self, active_module: str = "mafia") -> None:
+        self.active_module = active_module
+        self.reads: list[int] = []
+
+    async def get_active_module(self, user_id: int) -> str:
+        self.reads.append(user_id)
+        return self.active_module
+
+    async def set_active_module(self, user_id: int, active_module: str) -> None:
+        self.active_module = active_module
+
+
+class RecordingMafiaFsmMiddleware(MafiaFsmMiddleware):
+    def __init__(self, registry: TaskTrackingRegistry) -> None:
+        super().__init__(registry)
+        self.keys: list[StorageKey] = []
+
+    async def __call__(self, handler, event, data):
+        state = data.get("state")
+        if isinstance(state, FSMContext):
+            self.keys.append(state.key)
+        return await super().__call__(handler, event, data)
+
+
+class _TestUserSettings:
+    async def register_dm_user(self, user_id: int) -> None:
+        return None
+
+
+def _wire_advocate_runtime(
+    *,
+    bot: Bot,
+    storage: BaseStorage,
+    dispatcher: Dispatcher,
+    registry: TaskTrackingRegistry,
+    lifecycle: MafiaFsmLifecycle,
+    sleep: ControlledSleep,
+):
+    preference_repository = MutablePreferenceRepository()
+    preferences = UserModulePreferenceService(preference_repository)
+    dispatcher.update.outer_middleware(
+        ModuleRoutingSnapshotMiddleware(preferences)
+    )
+
+    zov_callbacks: list[str | None] = []
+    group_router = Router(name="group")
+    private_router = Router(name="private")
+
+    @private_router.callback_query()
+    async def zov_callback(callback: types.CallbackQuery) -> None:
+        zov_callbacks.append(callback.data)
+
+    internal_marker = object()
+    middleware = RecordingMafiaFsmMiddleware(registry)
+    mafia_root = create_mafia_root_router(
+        bot=bot,
+        storage=storage,
+        dispatcher=dispatcher,
+        middleware=middleware,
+        lifecycle=lifecycle,
+        internal_marker=internal_marker,
+        sleep=sleep,
+    )
+    system_router = create_system_router(
+        preferences=preferences,
+        settings=_TestUserSettings(),
+        group_router=group_router,
+        private_router=private_router,
+        mafia_root_router=mafia_root,
+        internal_marker=internal_marker,
+    )
+    dispatcher.include_router(system_router)
+    return (
+        system_router,
+        middleware,
+        preferences,
+        preference_repository,
+        internal_marker,
+        zov_callbacks,
+    )
 
 
 @pytest.fixture
@@ -305,15 +400,27 @@ async def app_parts():
     storage = LockCheckingMemoryStorage(registry)
     session = RecordingTelegramSession()
     bot = Bot(token="123456789:TEST_TOKEN_12345", session=session)
-    dispatcher = Dispatcher(storage=storage)
+    dispatcher = Dispatcher(
+        storage=storage,
+        fsm_strategy=FSMStrategy.USER_IN_CHAT,
+    )
     sleep = ControlledSleep()
-    router = create_advocate_router(
-        bot,
-        storage,
-        MafiaFsmMiddleware(registry),
+    lifecycle = MafiaFsmLifecycle()
+    (
+        router,
+        middleware,
+        preferences,
+        preference_repository,
+        internal_marker,
+        zov_callbacks,
+    ) = _wire_advocate_runtime(
+        bot=bot,
+        storage=storage,
+        dispatcher=dispatcher,
+        registry=registry,
+        lifecycle=lifecycle,
         sleep=sleep,
     )
-    dispatcher.include_router(router)
 
     key = StorageKey(bot_id=bot.id, chat_id=55, user_id=55)
     await FSMContext(storage, key).update_data(**{MAIN_MESSAGE_ID_KEY: 1})
@@ -329,8 +436,14 @@ async def app_parts():
         registry=registry,
         sleep=sleep,
         key=key,
+        lifecycle=lifecycle,
+        middleware=middleware,
+        preferences=preferences,
+        preference_repository=preference_repository,
+        internal_marker=internal_marker,
+        zov_callbacks=zov_callbacks,
     )
-    await router.emit_shutdown(bot=bot)
+    await lifecycle.shutdown()
     await bot.session.close()
 
 
@@ -382,6 +495,57 @@ async def _feed_callback(
         app.bot,
         types.Update(update_id=update_id, callback_query=callback),
     )
+
+
+@pytest.mark.asyncio
+async def test_internal_advocate_update_preserves_full_fsm_key_after_module_switch(
+    app_parts,
+):
+    app = app_parts
+    business_connection_id = "business-connection-55"
+    message = types.Message(
+        message_id=9,
+        date=datetime.now(timezone.utc),
+        chat=types.Chat(id=55, type="private"),
+        from_user=_user(),
+        business_connection_id=business_connection_id,
+        text="probe",
+    ).as_(app.bot)
+    callback = types.CallbackQuery(
+        id="source-business-callback",
+        from_user=_user(),
+        chat_instance="private-chat",
+        message=message,
+        data="num:1",
+    ).as_(app.bot)
+    await app.dispatcher.feed_update(
+        app.bot,
+        types.Update(update_id=90, callback_query=callback).as_(app.bot),
+    )
+
+    source_key = app.middleware.keys[-1]
+    session_key = _session_key(FSMContext(app.storage, source_key))
+    assert source_key.business_connection_id == business_connection_id
+    await app.preferences.set_active_module(55, "zovbot")
+
+    events_before = len(app.middleware.keys)
+    internal_update = _internal_debounce_update(app.bot, session_key)
+    pending_token = object()
+    await app.dispatcher.feed_update(
+        app.bot,
+        internal_update,
+        **{
+            ADVOCATE_INTERNAL_MARKER_KEY: app.internal_marker,
+            "session_key": session_key,
+            "pending_token": pending_token,
+        },
+    )
+
+    assert len(app.middleware.keys) == events_before + 1
+    assert app.middleware.keys[-1] == source_key
+    assert session_key.business_connection_id == business_connection_id
+    assert session_key.destiny == source_key.destiny
+    assert app.zov_callbacks == []
 
 
 async def _start_advocate(app: AppParts, update_id: int = 1) -> None:
@@ -494,16 +658,26 @@ async def _build_lifecycle_app():
     fsm_storage = MafiaFsmStorage(storage, lifecycle)
     session = RecordingTelegramSession()
     bot = Bot(token="123456789:TEST_TOKEN_12345", session=session)
-    dispatcher = Dispatcher(storage=fsm_storage)
-    sleep = ControlledSleep()
-    router = create_advocate_router(
-        bot,
-        fsm_storage,
-        MafiaFsmMiddleware(registry),
-        sleep=sleep,
-        lifecycle=lifecycle,
+    dispatcher = Dispatcher(
+        storage=fsm_storage,
+        fsm_strategy=FSMStrategy.USER_IN_CHAT,
     )
-    dispatcher.include_router(router)
+    sleep = ControlledSleep()
+    (
+        router,
+        middleware,
+        preferences,
+        preference_repository,
+        internal_marker,
+        zov_callbacks,
+    ) = _wire_advocate_runtime(
+        bot=bot,
+        storage=fsm_storage,
+        dispatcher=dispatcher,
+        registry=registry,
+        lifecycle=lifecycle,
+        sleep=sleep,
+    )
 
     key = StorageKey(bot_id=bot.id, chat_id=55, user_id=55)
     await FSMContext(fsm_storage, key).update_data(**{MAIN_MESSAGE_ID_KEY: 1})
@@ -520,6 +694,12 @@ async def _build_lifecycle_app():
             registry=registry,
             sleep=sleep,
             key=key,
+            lifecycle=lifecycle,
+            middleware=middleware,
+            preferences=preferences,
+            preference_repository=preference_repository,
+            internal_marker=internal_marker,
+            zov_callbacks=zov_callbacks,
         ),
         fsm_storage,
         lifecycle,
@@ -544,7 +724,7 @@ async def test_pending_debounce_is_awaited_before_fsm_storage_closes():
             for task in asyncio.all_tasks()
         )
     finally:
-        await app.router.emit_shutdown(bot=app.bot)
+        await app.lifecycle.shutdown()
         await app.bot.session.close()
 
 
@@ -582,7 +762,7 @@ async def test_active_debounce_publication_finishes_before_fsm_storage_closes():
         assert app.registry.last_activity(app.key) is not None
     finally:
         app.session.edit_release.set()
-        await app.router.emit_shutdown(bot=app.bot)
+        await app.lifecycle.shutdown()
         await app.bot.session.close()
 
 

@@ -596,10 +596,10 @@
       "unexpected_error": "Logged; handler continues."
     },
     "ttl": {
-      "seconds": 86400,
+      "seconds": 1200,
       "cleanup_interval_seconds": 60,
       "timestamp_written": "Before each update when an FSMContext is present.",
-      "expired_test_condition": "now - last_activity > 86400",
+      "expired_test_condition": "now - last_activity > 1200",
       "implementation": "main.py iterates and deletes entries from MemoryStorage.storage."
     },
     "screen_api_error_behavior": {

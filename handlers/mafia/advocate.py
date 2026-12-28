@@ -1,15 +1,15 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from uuid import uuid4
 
-from aiogram import Bot, F, Router, html, types
+from aiogram import Bot, Dispatcher, F, Router, html, types
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import BaseStorage, StorageKey
 
 from domain.mafia.models import AdvocateSummary
 from handlers.mafia.advocate_states import AdvocateState
-from handlers.mafia.middleware import MafiaFsmMiddleware
 from handlers.mafia.screens import send_or_edit_screen
 from handlers.mafia.ui import texts
 from handlers.mafia.ui.keyboards import (
@@ -18,6 +18,7 @@ from handlers.mafia.ui.keyboards import (
     get_advocate_start_keyboard,
 )
 from infrastructure.mafia.lifecycle import MafiaFsmLifecycle
+from handlers.routing_context import ADVOCATE_INTERNAL_MARKER_KEY
 from services.mafia.advocate import (
     BATCH_DEBOUNCE_DELAY,
     AdvocateService,
@@ -53,6 +54,37 @@ def _session_key(state: FSMContext) -> AdvocateSessionKey:
         business_connection_id=state.key.business_connection_id,
         destiny=state.key.destiny,
     )
+
+
+def _internal_debounce_update(
+    bot: Bot,
+    session_key: AdvocateSessionKey,
+) -> types.Update:
+    user = types.User(
+        id=session_key.user_id,
+        is_bot=False,
+        first_name="Advocate",
+    )
+    message = types.Message(
+        message_id=0,
+        date=datetime.now(timezone.utc),
+        chat=types.Chat(id=session_key.chat_id, type="private"),
+        from_user=user,
+        message_thread_id=session_key.thread_id,
+        is_topic_message=session_key.thread_id is not None,
+        business_connection_id=session_key.business_connection_id,
+    ).as_(bot)
+    callback = types.CallbackQuery(
+        id=f"advocate-debounce-{uuid4().hex}",
+        from_user=user,
+        chat_instance="advocate-internal",
+        message=message,
+        data=_INTERNAL_DEBOUNCE_CALLBACK,
+    ).as_(bot)
+    return types.Update(
+        update_id=uuid4().int % (2**31),
+        callback_query=callback,
+    ).as_(bot)
 
 
 class _FsmAdvocateSessionPort:
@@ -103,12 +135,13 @@ class _FsmAdvocateResponsePort:
 
 
 def create_advocate_router(
+    *,
     bot: Bot,
     storage: BaseStorage,
-    middleware: MafiaFsmMiddleware,
-    *,
+    dispatcher: Dispatcher,
+    internal_marker: object,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-    lifecycle: MafiaFsmLifecycle | None = None,
+    lifecycle: MafiaFsmLifecycle,
 ) -> Router:
     service = AdvocateService(
         _FsmAdvocateSessionPort(storage),
@@ -198,23 +231,14 @@ def create_advocate_router(
     ) -> None:
         try:
             await sleep(BATCH_DEBOUNCE_DELAY)
-            callback = types.CallbackQuery(
-                id=f"advocate-debounce-{uuid4().hex}",
-                from_user=types.User(
-                    id=session_key.user_id,
-                    is_bot=False,
-                    first_name="Advocate",
-                ),
-                chat_instance="advocate-internal",
-                message=None,
-                data=_INTERNAL_DEBOUNCE_CALLBACK,
-            ).as_(bot)
+            update = _internal_debounce_update(bot, session_key)
             dispatch_task = asyncio.create_task(
-                router.propagate_event(
-                    "callback_query",
-                    callback,
-                    bot=bot,
-                    state=state,
+                dispatcher.feed_update(
+                    bot,
+                    update,
+                    **{
+                        ADVOCATE_INTERNAL_MARKER_KEY: internal_marker,
+                    },
                     session_key=session_key,
                     pending_token=pending_token,
                 )
@@ -309,8 +333,6 @@ def create_advocate_router(
                         ),
                     )
 
-    router.message.outer_middleware(middleware)
-    router.callback_query.outer_middleware(middleware)
     router.callback_query.register(
         start_advocate,
         F.data == "advocate_help",
@@ -334,7 +356,5 @@ def create_advocate_router(
         AdvocateState.active_session,
         F.text | F.caption,
     )
-    router.shutdown.register(shutdown)
-    if lifecycle is not None:
-        lifecycle.register_shutdown_callback(shutdown)
+    lifecycle.register_shutdown_callback(shutdown)
     return router

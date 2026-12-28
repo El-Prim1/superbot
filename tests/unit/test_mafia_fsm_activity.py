@@ -731,7 +731,7 @@ def test_cleanup_ttl_and_interval_match_contract(contract):
     ttl_contract = contract["ui_fsm"]["ttl"]
     auto_delete_contract = contract["ui_fsm"]["auto_delete"]
 
-    assert MAFIA_FSM_TTL_SECONDS == ttl_contract["seconds"] == 24 * 60 * 60
+    assert MAFIA_FSM_TTL_SECONDS == ttl_contract["seconds"] == 20 * 60
     assert (
         MAFIA_FSM_CLEANUP_INTERVAL_SECONDS
         == ttl_contract["cleanup_interval_seconds"]

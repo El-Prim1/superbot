@@ -1,0 +1,1 @@
+ADVOCATE_INTERNAL_MARKER_KEY = "_advocate_internal_marker"

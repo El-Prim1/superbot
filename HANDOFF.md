@@ -186,7 +186,7 @@ Progress is verified against source files, migrations, Git history and available
 
 ### Next planned stage: Stage 4 — Module routing and Runtime Integration
 
-Stage 4 has not started. Its plan includes defining exclusive update routing between ZovBot and Mafia, then implementing the deferred Runtime Integration without relying on router registration order. Preserve one-update/one-module handling and the existing ZovBot behavior.
+Stage 4 is in progress at Step 3.2. Runtime integration must preserve exclusive update routing between ZovBot and Mafia without relying on router registration order, with one-update/one-module handling and existing ZovBot behavior.
 
 Future integration requirements:
 
@@ -194,6 +194,17 @@ Future integration requirements:
 - `MafiaFsmLifecycle` is the sole owner of Mafia FSM-component shutdown, including the TTL worker and Advocate deferred tasks. Remove Advocate's duplicate router-level shutdown callback registration so each shutdown action has one owner.
 - Keep ZovBot and Mafia middleware and module lifecycles separate. The application-level shutdown coordinates both lifecycles; preserve `FSMStrategy.USER_IN_CHAT`.
 - Do not add a shared menu, active-module switching, or Mafia user entry points except as explicitly approved Stage 4 scope.
+
+### Stage 4 — Step 3.2 — Runtime integration (in progress)
+
+- Current branch and HEAD at start: `main`, `105eb031d7f6cc2271918755c85ba39977c75ee2`. No commit or push has been made.
+- Preserve the two pre-existing untracked Step 3.1 files, `handlers/module_routing.py` and `tests/unit/test_module_routing.py`; they must not be edited or overwritten.
+- Runtime wiring is partially implemented: `main.py` now builds a System Router as the sole Dispatcher child, adds preference service wiring and snapshot middleware, and constructs Mafia FSM lifecycle/storage/cleanup components. New router modules are `handlers/system/` and `handlers/mafia/router.py`; `handlers/routing_context.py` holds the private Advocate marker key.
+- `handlers/private/handlers.py` no longer registers `/start`; `handlers/mafia/advocate.py` is being migrated to public `Dispatcher.feed_update()` and a reconstructed private callback Message. `MAFIA_FSM_TTL_SECONDS` and its behavior-contract expectation were changed to 20 minutes; the cleanup interval remains 60 seconds.
+- aiogram 3.30.0 probe: a synthetic callback with `message=None` does not preserve `business_connection_id`; a synthetic callback with a private Message reconstructed from the source key passes through public `Dispatcher.feed_update()` and matched all six `StorageKey` fields, including `business_connection_id` and `destiny`.
+- The user confirmed that private `InaccessibleMessage` callbacks use the existing snapshot path; `message=None` callbacks must not read preference. Minimal runtime probes confirmed exactly one preference read for private `InaccessibleMessage` and none for `message=None`.
+- Work stopped while adapting Advocate handler tests to the System → Mafia gate → Mafia root path. The partial changes in `tests/unit/test_mafia_advocate_handlers.py` are not yet validated; `tests/unit/test_shutdown.py` and full routing tests still need updating.
+- Continue by finishing routing/Advocate/lifecycle/TTL tests, then run the full unit suite, PostgreSQL integration tests if `SUPABASE_TEST_DSN` is available, `python -m compileall -q .`, `git diff --check`, import-boundary checks, and middleware/shutdown registration checks. Recheck the two protected Step 3.1 file hashes. Do not commit or push.
 
 ## 5. Development workflow and Git/CI
 

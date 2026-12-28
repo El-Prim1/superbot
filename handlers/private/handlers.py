@@ -190,10 +190,6 @@ def _valid_int(value: str) -> bool:
 def create_private_router(settings: UserSettingsService) -> Router:
     router = Router(name="private")
 
-    @router.message(F.chat.type == "private", Command("start"))
-    async def start(message: Message) -> None:
-        await handle_start(message, settings)
-
     @router.message(F.chat.type == "private", Command("menu"))
     async def menu(message: Message) -> None:
         await handle_menu(message, settings)
